@@ -28,13 +28,14 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 from typing import Callable, Optional
 
 SR = 44100
 # bump when the mix graph changes so cached previews are rebuilt
-MIX_VERSION = 2
+MIX_VERSION = 3
 
 
 def log(*a):
@@ -48,6 +49,14 @@ def probe_duration(path: str) -> float:
         return float(r.stdout.strip())
     except ValueError:
         return 0.0
+
+
+def measure_mean_db(path: str) -> Optional[float]:
+    """Mean level of a file in dBFS (volumedetect), used for a static bed gain."""
+    p = subprocess.run(["ffmpeg", "-hide_banner", "-i", path, "-af", "volumedetect",
+                        "-f", "null", "-"], capture_output=True, text=True)
+    m = re.search(r"mean_volume:\s*(-?[\d.]+) dB", p.stderr or "")
+    return float(m.group(1)) if m else None
 
 
 def probe_height(path: str) -> int:
@@ -137,14 +146,15 @@ def background_bed(work: str, source: str, start: float, duration: float,
 # ---------------------------------------------------------------------------
 def build_mix(background: str, segments: list[dict], total: float, out: str,
               bg_gain: float = 0.85, normalize: bool = True,
-              bg_loudnorm: bool = False, bg_target: float = -21.0) -> str:
+              bg_level: bool = False, bg_target_db: float = -22.0) -> str:
     """
     segments: [{audio, start (seconds, absolute in the mix), tempo}]
 
-    `bg_loudnorm` levels the isolated bed to a fixed loudness, because Demucs
-    does not preserve the absolute gain of the original mix (the `no_vocals`
-    stem typically comes out 6-12 dB quieter). Without it the music would be
-    nearly inaudible under the dub.
+    `bg_level` applies a single *static* gain to the isolated bed, measured
+    once with volumedetect. Demucs does not preserve the absolute gain (the
+    `no_vocals` stem comes out 6-12 dB quieter), but a dynamic loudnorm there
+    pumps the music and amplifies Demucs' vocal residue, so only the offset is
+    corrected - and the boost is capped.
     """
     cmd = ["ffmpeg", "-y", "-v", "error", "-i", background]
     for s in segments:
@@ -154,9 +164,14 @@ def build_mix(background: str, segments: list[dict], total: float, out: str,
     fmt = f"aformat=sample_fmts=fltp:sample_rates={SR}:channel_layouts=stereo"
     labels = "[b]"
     chain_bg = f"[0:a]{fmt}"
-    if bg_loudnorm:
-        chain_bg += f",loudnorm=I={bg_target}:TP=-2:LRA=11"
-    chain_bg += f",volume={bg_gain:.2f}[b]"
+    if bg_level:
+        mean = measure_mean_db(background)
+        if mean is not None:
+            gain_db = max(0.0, min(bg_target_db - mean, 14.0))
+            chain_bg += f",volume={gain_db:.1f}dB"
+    else:
+        chain_bg += f",volume={bg_gain:.2f}"
+    chain_bg += "[b]"
     graph.append(chain_bg)
 
     for i, s in enumerate(segments):
@@ -172,11 +187,14 @@ def build_mix(background: str, segments: list[dict], total: float, out: str,
     n = len(segments) + 1
     tail = f"amix=inputs={n}:duration=first:normalize=0"
     if normalize:
-        tail += ",loudnorm=I=-16:TP=-1.5:LRA=11"
+        # Peak safety only: a limiter cannot pump the way loudnorm does.
+        tail += ",alimiter=limit=0.95:level=disabled"
+    tail += ",aresample=48000"
     graph.append(f"{labels}{tail}[out]")
 
     cmd += ["-filter_complex", ";".join(graph), "-map", "[out]",
-            "-c:a", "aac", "-b:a", "192k", "-t", f"{total:.3f}", out]
+            "-ar", "48000", "-c:a", "aac", "-b:a", "192k",
+            "-t", f"{total:.3f}", out]
     run(cmd)
     return out
 
@@ -231,7 +249,7 @@ def chunk_preview(work: str, chunk: dict, segments: list[dict],
 
     # keep the preview short enough for the browser
     build_mix(bg, rel, min(total, probe_duration(bg) or total), out,
-              bg_loudnorm=(used == "demucs"))
+              bg_level=(used == "demucs"))
     return out
 
 
@@ -291,7 +309,7 @@ def render_final(work: str, state: dict, quality: str, out: str,
     audio = os.path.join(work, "review", "final.m4a")
     tmp_audio = audio[:-4] + ".part.m4a"
     build_mix(bg, segs, total, tmp_audio, bg_gain=bg_gain,
-              bg_loudnorm=(used == "demucs"))
+              bg_level=(used == "demucs"))
     os.replace(tmp_audio, audio)
 
     say("چسباندن صدا به ویدیو و اعمال کیفیت…")
@@ -300,7 +318,7 @@ def render_final(work: str, state: dict, quality: str, out: str,
     cmd = ["ffmpeg", "-y", "-v", "error", "-i", source, "-i", audio,
            "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-crf", "20",
            "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac",
-           "-b:a", "192k", "-movflags", "+faststart", "-shortest"]
+           "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", "-shortest"]
     if h and (src_h == 0 or h < src_h):
         cmd += ["-vf", f"scale=-2:{h}"]
     # Render to a temp name and rename atomically: the CI job treats the mere
