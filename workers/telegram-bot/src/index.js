@@ -85,25 +85,23 @@ export class StateDO {
   }
 }
 
-const stores = new WeakMap();
 function store(env) {
-  let s = stores.get(env);
-  if (!s) {
-    const stub = env.STATE.get(env.STATE.idFromName("global"));
-    const call = async (body) => {
-      const r = await stub.fetch("https://state/", { method: "POST", body: JSON.stringify(body) });
-      if (!r.ok) throw new Error(`state ${body.op} -> ${r.status}`);
-      return r.json();
-    };
-    s = {
-      get: (key, type) => call({ op: "get", key, type }),
-      put: (key, value) => call({ op: "put", key, value }),
-      delete: (key) => call({ op: "delete", key }),
-      list: (opts = {}) => call({ op: "list", prefix: opts.prefix || "" }),
-    };
-    stores.set(env, s);
-  }
-  return s;
+  // A Durable Object stub is an I/O object: it belongs to the request that
+  // created it. Caching it across requests (in a module-level map) fails with
+  // "Cannot perform I/O on behalf of a different request", so a fresh stub is
+  // created for every call. `idFromName` + `get` are cheap.
+  const stub = env.STATE.get(env.STATE.idFromName("global"));
+  const call = async (body) => {
+    const r = await stub.fetch("https://state/", { method: "POST", body: JSON.stringify(body) });
+    if (!r.ok) throw new Error(`state ${body.op} -> ${r.status}`);
+    return r.json();
+  };
+  return {
+    get: (key, type) => call({ op: "get", key, type }),
+    put: (key, value) => call({ op: "put", key, value }),
+    delete: (key) => call({ op: "delete", key }),
+    list: (opts = {}) => call({ op: "list", prefix: opts.prefix || "" }),
+  };
 }
 
 const BTN = {
