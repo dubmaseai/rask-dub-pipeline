@@ -83,6 +83,7 @@ on:
 
 permissions:
   contents: write
+  statuses: write
 
 concurrency:
   # One run per *dispatch*, not per branch: a review session can stay open for
@@ -298,6 +299,14 @@ jobs:
           echo "::notice title=Review studio::$URL"
           echo "REVIEW_URL=$URL" >> "$GITHUB_ENV"
 
+          # Step summaries are not readable through the REST API, so publish
+          # the studio link as a commit status: it is visible in the UI and
+          # machine-readable at /repos/{owner}/{repo}/commits/{sha}/statuses.
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
+            -f state=pending -f context="review-studio" \
+            -f target_url="$URL" -f description="review studio is open" \
+            >/dev/null 2>&1 || true
+
           # merge.json is written only after the render AND the release upload
           # are finished, so a half-written file can never be mistaken for done.
           MARKER=work/review/merge.json
@@ -333,6 +342,11 @@ jobs:
               print("::notice title=Merge::final.mp4 is ready as an artifact / download")
           PY
             if grep -q '"status": "done"' "$MARKER"; then
+              REL=$(python -c "import json;m=json.load(open('work/review/merge.json'));print((m.get('result') or {}).get('release_url') or '')")
+              gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
+                -f state=success -f context="review-studio" \
+                -f target_url="${REL:-$URL}" -f description="final video ready" \
+                >/dev/null 2>&1 || true
               echo "### ✅ خروجی نهایی آماده شد" >> "$GITHUB_STEP_SUMMARY"
               echo "فایل در تب Artifacts (نام \`final\`) و در Releases موجود است." >> "$GITHUB_STEP_SUMMARY"
               echo "لینک استودیو ۹۰ ثانیه دیگر بسته می‌شود؛ دانلودهای بزرگ را از Release بگیر." >> "$GITHUB_STEP_SUMMARY"
@@ -341,6 +355,10 @@ jobs:
             fi
           else
             echo "::warning::no merge was requested"
+            gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
+              -f state=error -f context="review-studio" \
+              -f target_url="$URL" -f description="no final merge" \
+              >/dev/null 2>&1 || true
           fi
 
           kill $SRV 2>/dev/null || true
