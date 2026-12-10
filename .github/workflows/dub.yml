@@ -64,6 +64,16 @@ on:
         required: false
         default: 57.5
         type: number
+      chunks_per_account:
+        description: "Chunks per free account (1 = fastest, more accounts) | تعداد تکه در هر اکانت"
+        required: false
+        default: 3
+        type: number
+      chunk_budget:
+        description: "Seconds of dubbing per account (free tier is 180s) | ثانیه‌ی دوبله در هر اکانت"
+        required: false
+        default: 165
+        type: number
       background:
         description: "Background source | منبع پس‌زمینه"
         required: false
@@ -129,7 +139,9 @@ jobs:
             --quality "${{ inputs.quality }}" \
             --src-lang "${{ inputs.source_lang }}" \
             --dst-lang "${{ inputs.target_lang }}" \
-            --max-len "${{ inputs.max_chunk_seconds }}"
+            --max-len "${{ inputs.max_chunk_seconds }}" \
+            --budget "${{ inputs.chunk_budget }}" \
+            --max-chunks-per-account "${{ inputs.chunks_per_account }}"
 
       - name: Show plan
         run: |
