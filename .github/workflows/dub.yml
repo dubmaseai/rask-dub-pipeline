@@ -145,12 +145,15 @@ jobs:
   dub:
     name: "Account runner ${{ matrix.group.index }}"
     needs: prepare
-    if: ${{ !inputs.stop_after_prepare }}
+    # `inputs.*` arrive as strings when the run is started through the REST API,
+    # so compare the rendered value instead of relying on truthiness: the string
+    # "false" is truthy in expressions and would silently skip the whole matrix.
+    if: ${{ format('{0}', inputs.stop_after_prepare) != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
       fail-fast: false
-      max-parallel: ${{ (inputs.parallel && inputs.max_parallel) || 1 }}
+      max-parallel: ${{ format('{0}', inputs.parallel) == 'true' && fromJSON(format('{0}', inputs.max_parallel)) || 1 }}
       matrix:
         group: ${{ fromJson(needs.prepare.outputs.groups) }}
     steps:
@@ -194,7 +197,7 @@ jobs:
   review:
     name: "Review studio: listen, edit, re-voice, merge"
     needs: [prepare, dub]
-    if: ${{ inputs.review && !inputs.stop_after_prepare }}
+    if: ${{ format('{0}', inputs.review) == 'true' && format('{0}', inputs.stop_after_prepare) != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
@@ -343,7 +346,7 @@ jobs:
   merge:
     name: "Main runner: merge + release (no review)"
     needs: [prepare, dub]
-    if: ${{ !inputs.review }}
+    if: ${{ format('{0}', inputs.review) != 'true' && format('{0}', inputs.stop_after_prepare) != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
