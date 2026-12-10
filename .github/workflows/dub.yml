@@ -269,36 +269,54 @@ jobs:
           echo "::notice title=Review studio::$URL"
           echo "REVIEW_URL=$URL" >> "$GITHUB_ENV"
 
+          # merge.json is written only after the render AND the release upload
+          # are finished, so a half-written file can never be mistaken for done.
+          MARKER=work/review/merge.json
           DEADLINE=$(( $(date +%s) + ${REVIEW_TIMEOUT:-180} * 60 ))
-          while [ ! -s work/review/final.mp4 ]; do
+          echo "Waiting for the final merge (timeout: ${REVIEW_TIMEOUT:-180} min) ..."
+          while [ ! -s "$MARKER" ]; do
             if [ "$(date +%s)" -gt "$DEADLINE" ]; then
-              echo "::warning::review timed out after ${REVIEW_TIMEOUT} minutes"
+              echo "::warning::review timed out after ${REVIEW_TIMEOUT} minutes — no final merge"
               break
             fi
             if ! kill -0 $SRV 2>/dev/null; then
-              echo "::error::review server stopped"; tail -60 review.log; exit 1
+              echo "::error::review server stopped unexpectedly"; tail -60 review.log; exit 1
             fi
-            sleep 15
+            sleep 5
           done
+
+          if [ -s "$MARKER" ]; then
+            python - <<'PY'
+          import json, os
+          m = json.load(open("work/review/merge.json"))
+          print("merge:", m.get("status"))
+          if m.get("status") == "done":
+              r = m.get("result") or {}
+              print("duration:", r.get("duration"), "size:", r.get("size"),
+                    "background:", r.get("background"), "segments:", r.get("segments"))
+              if r.get("release_url"):
+                  print("release:", r["release_url"])
+          else:
+              print("error:", m.get("error"))
+          if m.get("status") == "done" and r.get("release_url"):
+              print(f"::notice title=Release::{r['release_url']}")
+          elif m.get("status") == "done":
+              print("::notice title=Merge::final.mp4 is ready as an artifact / download")
+          PY
+            if grep -q '"status": "done"' "$MARKER"; then
+              echo "### ✅ خروجی نهایی آماده شد" >> "$GITHUB_STEP_SUMMARY"
+              echo "فایل در تب Artifacts (نام \`final\`) و در Releases موجود است." >> "$GITHUB_STEP_SUMMARY"
+              echo "لینک استودیو ۹۰ ثانیه دیگر بسته می‌شود؛ دانلودهای بزرگ را از Release بگیر." >> "$GITHUB_STEP_SUMMARY"
+              # grace period so the page can still serve the direct download
+              sleep 90
+            fi
+          else
+            echo "::warning::no merge was requested"
+          fi
 
           kill $SRV 2>/dev/null || true
           echo "--- review log (tail) ---"
           tail -30 review.log || true
-          if [ -s work/review/final.mp4 ]; then
-            ls -lh work/review/final.mp4
-            python - <<'PY'
-          import json, os
-          p = "work/review/state.json"
-          if os.path.exists(p):
-              s = json.load(open(p))
-              m = s.get("merge") or {}
-              print("merge:", m.get("status"), m.get("release_url") or "")
-              if m.get("release_url"):
-                  print(f"::notice title=Release::{m['release_url']}")
-          PY
-          else
-            echo "::warning::no final.mp4 was produced"
-          fi
 
       - name: Keep the final file as an artifact
         if: ${{ hashFiles('work/review/final.mp4') != '' }}

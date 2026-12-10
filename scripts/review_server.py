@@ -64,6 +64,19 @@ def state_path() -> str:
     return os.path.join(WORK, "review", "state.json")
 
 
+def marker_path() -> str:
+    """Written only after the merge (and the release upload) really finished."""
+    return os.path.join(WORK, "review", "merge.json")
+
+
+def write_marker(payload: dict) -> None:
+    path = marker_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".tmp", "w") as f:
+        json.dump(payload, f, ensure_ascii=False)
+    os.replace(path + ".tmp", path)
+
+
 def load_state() -> dict:
     with STATE_LOCK:
         with open(state_path()) as f:
@@ -313,6 +326,10 @@ def run_merge(quality: str):
     env = dict(os.environ)
     out = os.path.join(WORK, "review", "final.mp4")
     try:
+        try:
+            os.remove(marker_path())
+        except FileNotFoundError:
+            pass
         MERGE.update({"status": "running", "log": ["شروع مرج…"], "result": None})
         state = load_state()
 
@@ -343,8 +360,13 @@ def run_merge(quality: str):
         state = load_state()
         state["merge"] = {"status": "done", "result": result, "release_url": release_url}
         save_state(state)
+        write_marker({"status": "done", "result": {**result, "release_url": release_url}})
     except Exception as e:
         MERGE.update({"status": "error", "log": MERGE["log"] + [f"خطا: {e}"]})
+        try:
+            write_marker({"status": "error", "error": str(e)})
+        except Exception:
+            pass
         try:
             state = load_state()
             state["merge"] = {"status": "error", "error": str(e)}
@@ -381,6 +403,14 @@ def api_final():
 @app.get("/api/health")
 def health():
     return {"ok": True, "workdir": os.path.abspath(WORK)}
+
+
+@app.get("/api/marker")
+def api_marker():
+    if not os.path.exists(marker_path()):
+        return {"status": "pending"}
+    with open(marker_path()) as f:
+        return json.load(f)
 
 
 app.mount("/ui", StaticFiles(directory=UI), name="ui")

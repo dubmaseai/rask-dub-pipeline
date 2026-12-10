@@ -33,6 +33,8 @@ import subprocess
 from typing import Callable, Optional
 
 SR = 44100
+# bump when the mix graph changes so cached previews are rebuilt
+MIX_VERSION = 2
 
 
 def log(*a):
@@ -134,9 +136,15 @@ def background_bed(work: str, source: str, start: float, duration: float,
 # mixing
 # ---------------------------------------------------------------------------
 def build_mix(background: str, segments: list[dict], total: float, out: str,
-              bg_gain: float = 0.85, normalize: bool = True) -> str:
+              bg_gain: float = 0.85, normalize: bool = True,
+              bg_loudnorm: bool = False, bg_target: float = -21.0) -> str:
     """
     segments: [{audio, start (seconds, absolute in the mix), tempo}]
+
+    `bg_loudnorm` levels the isolated bed to a fixed loudness, because Demucs
+    does not preserve the absolute gain of the original mix (the `no_vocals`
+    stem typically comes out 6-12 dB quieter). Without it the music would be
+    nearly inaudible under the dub.
     """
     cmd = ["ffmpeg", "-y", "-v", "error", "-i", background]
     for s in segments:
@@ -145,7 +153,11 @@ def build_mix(background: str, segments: list[dict], total: float, out: str,
     graph: list[str] = []
     fmt = f"aformat=sample_fmts=fltp:sample_rates={SR}:channel_layouts=stereo"
     labels = "[b]"
-    graph.append(f"[0:a]{fmt},volume={bg_gain:.2f}[b]")
+    chain_bg = f"[0:a]{fmt}"
+    if bg_loudnorm:
+        chain_bg += f",loudnorm=I={bg_target}:TP=-2:LRA=11"
+    chain_bg += f",volume={bg_gain:.2f}[b]"
+    graph.append(chain_bg)
 
     for i, s in enumerate(segments):
         delay = max(0, int(round(s["start"] * 1000)))
@@ -187,7 +199,8 @@ def chunk_preview(work: str, chunk: dict, segments: list[dict],
     """
     total = float(chunk["end"]) - float(chunk["start"])
     sig = hashlib.sha1(json.dumps(
-        [[s["id"], s.get("version"), round(s["start"] - chunk["start"], 3)] for s in segments]
+        {"v": MIX_VERSION, "mode": mode,
+         "segs": [[s["id"], s.get("version"), round(s["start"] - chunk["start"], 3)] for s in segments]}
     ).encode()).hexdigest()[:10]
     cache_dir = os.path.join(work, "review", "previews")
     os.makedirs(cache_dir, exist_ok=True)
@@ -217,7 +230,8 @@ def chunk_preview(work: str, chunk: dict, segments: list[dict],
         bg = tmp_bg
 
     # keep the preview short enough for the browser
-    build_mix(bg, rel, min(total, probe_duration(bg) or total), out)
+    build_mix(bg, rel, min(total, probe_duration(bg) or total), out,
+              bg_loudnorm=(used == "demucs"))
     return out
 
 
@@ -275,7 +289,10 @@ def render_final(work: str, state: dict, quality: str, out: str,
 
     say(f"میکس {len(segs)} سگمنت روی {total:.1f} ثانیه…")
     audio = os.path.join(work, "review", "final.m4a")
-    build_mix(bg, segs, total, audio, bg_gain=bg_gain)
+    tmp_audio = audio[:-4] + ".part.m4a"
+    build_mix(bg, segs, total, tmp_audio, bg_gain=bg_gain,
+              bg_loudnorm=(used == "demucs"))
+    os.replace(tmp_audio, audio)
 
     say("چسباندن صدا به ویدیو و اعمال کیفیت…")
     h = QUALITY_HEIGHTS.get(quality)
@@ -286,8 +303,12 @@ def render_final(work: str, state: dict, quality: str, out: str,
            "-b:a", "192k", "-movflags", "+faststart", "-shortest"]
     if h and (src_h == 0 or h < src_h):
         cmd += ["-vf", f"scale=-2:{h}"]
-    cmd.append(out)
+    # Render to a temp name and rename atomically: the CI job treats the mere
+    # existence of final.mp4 as "done", so it must never see a partial file.
+    tmp = out[:-4] + ".part.mp4" if out.endswith(".mp4") else out + ".part"
+    cmd.append(tmp)
     run(cmd)
+    os.replace(tmp, out)
     size = os.path.getsize(out)
     say(f"خروجی ساخته شد: {os.path.basename(out)} ({size / 1e6:.1f} MB)")
     return {"path": out, "size": size, "duration": probe_duration(out),
