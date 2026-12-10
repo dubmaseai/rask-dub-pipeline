@@ -27,6 +27,7 @@ const runs = new Map();
 const jobs = new Map();
 const statuses = new Map();
 const releases = [];
+let jobs404 = false;
 
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
@@ -52,7 +53,10 @@ globalThis.fetch = async (url, init = {}) => {
     return json({ workflow_runs: [...runs.values()] });
   }
   if ((m = u.pathname.match(/\/actions\/runs\/(\d+)$/))) return json(runs.get(Number(m[1])));
-  if ((m = u.pathname.match(/\/actions\/runs\/(\d+)\/jobs$/))) return json({ jobs: jobs.get(Number(m[1])) || [] });
+  if ((m = u.pathname.match(/\/actions\/runs\/(\d+)\/jobs$/))) {
+    if (jobs404) return json({ message: "Not Found" }, 404);
+    return json({ jobs: jobs.get(Number(m[1])) || [] });
+  }
   if ((m = u.pathname.match(/\/commits\/([^/]+)\/statuses$/))) return json(statuses.get(m[1]) || []);
   if (u.pathname.endsWith("/releases")) return json(releases);
   return json({ message: "not mocked" }, 404);
@@ -189,6 +193,50 @@ function makeRun(id, over = {}) {
 
   const msg = lastTg("sendMessage")?.body.text || "";
   check("user got the dispatch message", msg.includes("ران دوبله ثبت شد"), msg.slice(0, 80));
+}
+
+// ---------------------------------------------------------------------------
+// 2b. /jobs 404s for a moment after dispatch: the confirmation must survive
+// ---------------------------------------------------------------------------
+{
+  kv.clear();
+  runs.clear();
+  makeRun(300);
+  jobs404 = true;
+  await sendUpdate(message("https://example.com/early.mp4"));
+  const msg = lastTg("sendMessage")?.body.text || "";
+  check("confirmation survives a 404 on /jobs", msg.includes("ران دوبله ثبت شد"), msg.slice(0, 90));
+  check("run still tracked", !!kv.get("run:300"));
+  jobs404 = false;
+}
+
+// ---------------------------------------------------------------------------
+// 2c. media messages: a bare video is explained, a caption link is used
+// ---------------------------------------------------------------------------
+{
+  kv.clear();
+  runs.clear();
+  const dispatches = () => ghCalls.filter((c) => c.method === "POST" && c.path.endsWith("/dispatches")).length;
+  const before = dispatches();
+
+  await sendUpdate({
+    message: { message_id: 5, chat: { id: 42 }, video: { file_id: "v", duration: 10 } },
+  });
+  const hint = lastTg("sendMessage")?.body.text || "";
+  check("bare video gets an explanation", hint.includes("لینک ویدیو"), hint.slice(0, 60));
+  check("no dispatch for a bare video", dispatches() === before);
+
+  makeRun(301);
+  await sendUpdate({
+    message: {
+      message_id: 6,
+      chat: { id: 42 },
+      caption: "https://example.com/cap.mp4",
+      document: { file_id: "d" },
+    },
+  });
+  const msg = lastTg("sendMessage")?.body.text || "";
+  check("a link in the caption still dispatches", msg.includes("ران دوبله ثبت شد"), msg.slice(0, 60));
 }
 
 // ---------------------------------------------------------------------------

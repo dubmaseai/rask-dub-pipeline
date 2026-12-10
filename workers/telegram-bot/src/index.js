@@ -207,7 +207,7 @@ function langLabel(code) {
 async function onUpdate(update, env) {
   if (update.callback_query) return onCallback(update.callback_query, env);
   const msg = update.message;
-  if (!msg || !msg.text) return;
+  if (!msg) return;
 
   const chatId = String(msg.chat.id);
   if (!allowed(env, chatId)) {
@@ -219,7 +219,22 @@ async function onUpdate(update, env) {
     return;
   }
 
-  const text = msg.text.trim();
+  // text, or the caption of a media message
+  const text = String(msg.text || msg.caption || "").trim();
+  if (!text) {
+    if (msg.video || msg.document || msg.audio || msg.voice || msg.video_note || msg.photo) {
+      await tg(env, "sendMessage", {
+        chat_id: chatId,
+        text:
+          "📎 فایل مستقیم را نمی‌توانم بگیرم (سقف Bot API برای دریافت فایل ۲۰MB است و ورک‌فلو هم به لینک نیاز دارد).\n" +
+          "لینک ویدیو را بفرست (YouTube / Vimeo / لینک مستقیم <code>.mp4</code>).",
+        parse_mode: "HTML",
+        disable_web_page_preview: true,
+      });
+    }
+    return;
+  }
+
   if (text.startsWith("/")) return onCommand(env, chatId, text);
 
   const url = (text.match(/https?:\/\/\S+/) || [])[0];
@@ -554,7 +569,19 @@ async function startRun(env, chatId, videoUrl) {
     created_at: Date.now(),
   };
 
-  const text = await statusText(env, rec, run, null);
+  let text;
+  try {
+    text = await statusText(env, rec, run, null);
+  } catch (e) {
+    console.error("initial status failed", e.message);
+    text = [
+      "🚀 <b>ران دوبله ثبت شد</b>",
+      "",
+      `کیفیت: <b>${esc(rec.quality)}</b> · زبان: <b>${esc(langLabel(rec.target_lang))}</b>`,
+      "",
+      `<a href="${esc(run.html_url)}">مشاهده در گیت‌هاب</a>`,
+    ].join("\n");
+  }
   const sent = await tg(env, "sendMessage", {
     chat_id: chatId,
     text,
@@ -618,7 +645,7 @@ async function pollOne(env, key) {
   if (!rec || rec.final_sent) return;
 
   const run = await gh(env, `/repos/${env.GITHUB_REPO}/actions/runs/${rec.run_id}`);
-  const jobs = await gh(env, `/repos/${env.GITHUB_REPO}/actions/runs/${rec.run_id}/jobs`);
+  const jobs = await fetchJobs(env, rec.run_id);
 
   if (run.status !== "completed") {
     const text = await statusText(env, rec, run, jobs);
@@ -719,6 +746,16 @@ async function pollOne(env, key) {
   }
 }
 
+async function fetchJobs(env, runId) {
+  try {
+    return await gh(env, `/repos/${env.GITHUB_REPO}/actions/runs/${runId}/jobs`);
+  } catch (e) {
+    // GitHub answers 404 on /jobs for a few seconds after the dispatch
+    if (!String(e.message).includes("-> 404")) throw e;
+    return { jobs: [] };
+  }
+}
+
 function failedJobs(jobs) {
   return (jobs || [])
     .filter((j) => j.conclusion && !["success", "skipped", "neutral"].includes(j.conclusion))
@@ -772,9 +809,7 @@ async function findRelease(env, runId) {
 
 async function statusText(env, rec, run, jobsPayload) {
   if (!run) run = await gh(env, `/repos/${env.GITHUB_REPO}/actions/runs/${rec.run_id}`);
-  const jobs = jobsPayload
-    ? jobsPayload.jobs
-    : (await gh(env, `/repos/${env.GITHUB_REPO}/actions/runs/${rec.run_id}/jobs`)).jobs;
+  const jobs = jobsPayload ? jobsPayload.jobs || [] : (await fetchJobs(env, rec.run_id)).jobs || [];
 
   const accounts = jobs.filter((j) => j.name.startsWith("Account runner"));
   const accDone = accounts.filter((j) => j.status === "completed").length;
@@ -832,7 +867,12 @@ async function sendStatus(env, chatId) {
   }
 
   const run = await gh(env, `/repos/${env.GITHUB_REPO}/actions/runs/${rec.run_id}`);
-  const text = await statusText(env, rec, run, null);
+  let text;
+  try {
+    text = await statusText(env, rec, run, null);
+  } catch (e) {
+    text = `وضعیت: <b>${esc(run.status)}</b>\n<a href="${esc(run.html_url)}">مشاهده در گیت‌هاب</a>`;
+  }
   return tg(env, "sendMessage", {
     chat_id: chatId,
     text,
