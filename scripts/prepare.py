@@ -43,26 +43,39 @@ def run(cmd, check=True):
 
 def download(url: str, dest: str, quality: str) -> None:
     height = QUALITY_HEIGHTS.get(quality)
-    if url.startswith("/") or os.path.exists(url):
+    if os.path.exists(url):
         shutil.copy(url, dest)
         return
-    # direct media links are fetched as-is
-    if url.lower().endswith((".mp4", ".mov", ".mkv", ".webm", ".m4v")):
-        import requests
-        with requests.get(url, stream=True, timeout=600) as r:
-            r.raise_for_status()
-            with open(dest, "wb") as f:
-                for c in r.iter_content(1 << 20):
-                    f.write(c)
-        return
-    # everything else: yt-dlp (YouTube, Vimeo, ...)
-    if shutil.which("yt-dlp") is None:
+
+    direct = url.lower().split("?")[0].endswith((".mp4", ".mov", ".mkv", ".webm", ".m4v"))
+
+    # yt-dlp handles YouTube/Vimeo, HLS and plain media links (it sends sane
+    # headers, so hosts that reject bare requests work too).
+    if shutil.which("yt-dlp") is not None:
+        fmt = "bv*+ba/b"
+        if height:
+            fmt = f"bv*[height<={height}]+ba/b[height<={height}]/b"
+        rc = run(["yt-dlp", "-f", fmt, "--merge-output-format", "mp4",
+                  "--no-playlist", "--no-progress", "-o", dest, url], check=False)
+        if rc == 0 and os.path.exists(dest) and os.path.getsize(dest) > 0:
+            return
+        print("[prepare] yt-dlp failed, falling back to a direct request", flush=True)
+
+    if not direct:
         raise SystemExit("yt-dlp is required for non-direct links")
-    fmt = "bv*+ba/b"
-    if height:
-        fmt = f"bv*[height<={height}]+ba/b[height<={height}]/b"
-    run(["yt-dlp", "-f", fmt, "--merge-output-format", "mp4",
-         "--no-playlist", "-o", dest, url])
+
+    import requests
+    headers = {
+        "user-agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                       "AppleWebKit/537.36 (KHTML, like Gecko) "
+                       "Chrome/124.0 Safari/537.36"),
+        "referer": url,
+    }
+    with requests.get(url, stream=True, timeout=600, headers=headers) as r:
+        r.raise_for_status()
+        with open(dest, "wb") as f:
+            for c in r.iter_content(1 << 20):
+                f.write(c)
 
 
 def group_chunks(chunks, budget=165.0, max_chunks=3):
