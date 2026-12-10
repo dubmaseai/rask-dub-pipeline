@@ -70,8 +70,10 @@ curl -F "url=https://<worker>.workers.dev/telegram" \
      "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook"
 ```
 
-> `ALLOWED_CHAT_IDS` اگر خالی بماند ربات برای همه باز است. `/id` را بفرست،
-> عدد را در `ALLOWED_CHAT_IDS` بگذار و دوباره deploy کن (secret را به‌روز کن).
+> **قفل خودکار:** اگر `ALLOWED_CHAT_IDS` خالی باشد، اولین چتی که به ربات پیام
+> بدهد مالک ربات می‌شود و بقیه رد می‌شوند. برای انتقال مالکیت (یا اگر قبلاً
+> `/start` را از چت دیگری زده‌ای) `ALLOWED_CHAT_IDS` را ست کن؛ این مقدار همیشه
+> بر قفل خودکار اولویت دارد. شناسه‌ی چت را با `/id` بگیر.
 
 ## استفاده
 
@@ -113,7 +115,8 @@ npx wrangler tail          # لاگ زنده
 npx wrangler deployments   # تاریخچه
 ```
 
-- «⛔️ این ربات خصوصی است» → شناسه‌ی چت را به `ALLOWED_CHAT_IDS` اضافه کن (یا `/id`)
+- «⛔️ این ربات به یک چت دیگر قفل است» → شناسه‌ی چتت را (`/id`) در
+  `ALLOWED_CHAT_IDS` بگذار و secret را به‌روز کن.
 - webhook 403 → مقدار `WEBHOOK_SECRET` با `secret_token` تلگرام یکی نیست
 - dispatch 404/422 → نام ورک‌فلو یا مقدار یکی از ورودی‌ها (مثلاً `quality`)
   با `dub.yml` نمی‌خواند

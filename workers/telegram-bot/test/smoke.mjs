@@ -378,5 +378,22 @@ function makeRun(id, over = {}) {
   check("failed run cleaned up", !kv.get("run:456"));
 }
 
+// ---------------------------------------------------------------------------
+// 6. without ALLOWED_CHAT_IDS the first chat claims the bot
+// ---------------------------------------------------------------------------
+{
+  kv.clear();
+  tgCalls.length = 0;
+  env.ALLOWED_CHAT_IDS = "";
+  await sendUpdate({ message: { message_id: 1, chat: { id: 7 }, text: "/start" } });
+  check("first chat becomes the owner", kv.get("owner") === "7", kv.get("owner"));
+
+  tgCalls.length = 0;
+  await sendUpdate({ message: { message_id: 1, chat: { id: 8 }, text: "/start" } });
+  const txt = lastMsg()?.body.text || "";
+  check("a stranger is rejected", txt.includes("قفل است"), txt.slice(0, 60));
+  env.ALLOWED_CHAT_IDS = "42";
+}
+
 console.log(failures ? `\n${failures} check(s) failed` : "\nsmoke OK");
 process.exit(failures ? 1 : 0);

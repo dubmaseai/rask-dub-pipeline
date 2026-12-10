@@ -169,12 +169,24 @@ async function tg(env, method, payload) {
 const esc = (s) =>
   String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
-function allowed(env, chatId) {
+async function allowed(env, chatId) {
+  chatId = String(chatId);
   const list = String(env.ALLOWED_CHAT_IDS || "")
     .split(/[,\s]+/)
     .map((s) => s.trim())
     .filter(Boolean);
-  return list.length === 0 || list.includes(String(chatId));
+  if (list.length) return list.includes(chatId);
+
+  // No allowlist configured: lock the bot to the first chat that talks to it,
+  // so a bot with a public username is not open to strangers. Setting
+  // ALLOWED_CHAT_IDS always wins and can transfer ownership.
+  const owner = await store(env).get("owner");
+  if (!owner) {
+    await store(env).put("owner", chatId);
+    console.log("claimed owner", chatId);
+    return true;
+  }
+  return String(owner) === chatId;
 }
 
 // ---------------------------------------------------------------------------
@@ -245,10 +257,10 @@ async function handleUpdate(update, env) {
   if (!msg) return;
 
   const chatId = String(msg.chat.id);
-  if (!allowed(env, chatId)) {
+  if (!(await allowed(env, chatId))) {
     await tg(env, "sendMessage", {
       chat_id: chatId,
-      text: `⛔️ این ربات خصوصی است.\nشناسه‌ی چت تو: <code>${esc(chatId)}</code>\nاین را در <code>ALLOWED_CHAT_IDS</code> اضافه کن.`,
+      text: `⛔️ این ربات به یک چت دیگر قفل است.\nشناسه‌ی چت تو: <code>${esc(chatId)}</code>\nبرای انتقال، این عدد را در <code>ALLOWED_CHAT_IDS</code> بگذار.`,
       parse_mode: "HTML",
     });
     return;
@@ -410,6 +422,8 @@ function welcomeText(cfg) {
     } · پرامپت <b>${cfg.no_prompt ? "خاموش" : cfg.prompt ? "سفارشی" : "پیش‌فرض"}</b>`,
     "",
     "دکمه‌های پایین: 📤 ارسال لینک · 📊 وضعیت · ⚙️ تنظیمات · ❌ لغو",
+    "",
+    "🔒 این ربات روی همین چت قفل شد.",
   ].join("\n");
 }
 
@@ -493,7 +507,7 @@ async function sendSettings(env, chatId, cfg, note = "") {
 
 async function onCallback(cq, env) {
   const chatId = String(cq.message?.chat?.id ?? cq.from?.id);
-  if (!allowed(env, chatId)) {
+  if (!(await allowed(env, chatId))) {
     await tg(env, "answerCallbackQuery", { callback_query_id: cq.id, text: "⛔️ دسترسی نداری" });
     return;
   }
@@ -721,9 +735,9 @@ async function findNewRun(env, sinceMs) {
       if (new Date(r.created_at).getTime() < sinceMs - 15000) continue;
       // another chat may have dispatched at the same moment: never steal a
       // run that is already tracked by the bot
+      // another chat may have dispatched at the same moment: never adopt a run
+      // that is already tracked by the bot
       if (await store(env).get(`run:${r.id}`)) continue;
-      const chat = await store(env).get(`chat:${r.id}`, "json");
-      if (chat) continue;
       return r;
     }
     await sleep(2000);
@@ -838,6 +852,14 @@ async function pollOne(env, key) {
     reply_markup: { inline_keyboard: rows },
   });
 
+  if (!sent.ok && isFatalTg(sent)) {
+    // e.g. "chat not found" or "bot was blocked": retrying every minute cannot
+    // work, so drop the record instead of polling it until the end of time.
+    console.error("final send is fatal, dropping", key, sent.description);
+    await store(env).delete(key);
+    return;
+  }
+
   if (sent.ok) {
     rec.final_sent = true;
     if (rec.msg_id) {
@@ -866,6 +888,19 @@ async function fetchJobs(env, runId) {
     if (!String(e.message).includes("-> 404")) throw e;
     return { jobs: [] };
   }
+}
+
+const FATAL_TG = [
+  "chat not found",
+  "bot was blocked",
+  "user is deactivated",
+  "chat was deleted",
+  "bot can't initiate conversation",
+];
+
+function isFatalTg(res) {
+  const d = String(res?.description || "").toLowerCase();
+  return res?.error_code === 403 || FATAL_TG.some((t) => d.includes(t));
 }
 
 function failedJobs(jobs) {
