@@ -19,6 +19,7 @@ import argparse
 import glob
 import json
 import os
+import re
 import sys
 import time
 
@@ -57,6 +58,10 @@ def collect_plan(work: str) -> list[dict]:
             if idx < 0:
                 continue
             c = chunks.get(idx, {})
+            video = res.get("video") or ""
+            if video:
+                # the dub runner wrote an absolute path on its own machine
+                video = os.path.join(work, "dubbed", os.path.basename(video))
             plan.append({
                 "index": idx,
                 "start": float(c.get("start", 0.0)),
@@ -68,7 +73,7 @@ def collect_plan(work: str) -> list[dict]:
                 "space_id": acc.get("space_id"),
                 "refresh_token": acc.get("refresh_token"),
                 "id_token": acc.get("id_token"),
-                "video": res.get("video"),
+                "video": video or None,
             })
     plan.sort(key=lambda x: x["index"])
 
@@ -141,12 +146,21 @@ def build(work: str, bg_mode: str = "demucs", log_fn=print) -> dict:
             if ".wav" in url.split("?")[0].lower():
                 ext = ".wav"
             fn = os.path.join(audio_dir, f"{s['id']}{ext}")
-            if not os.path.exists(fn) or os.path.getsize(fn) < 500:
+            # A previous run (or a local review) may already hold a newer take.
+            older = sorted(glob.glob(os.path.join(audio_dir, f"{s['id']}*")),
+                           key=lambda p: os.path.getmtime(p))
+            if older and os.path.getsize(older[-1]) >= 500:
+                fn = older[-1]
+            elif not os.path.exists(fn) or os.path.getsize(fn) < 500:
                 try:
                     rask_voice.download(url, fn)
                 except Exception as e:
                     log_fn(f"  [warn] segment {i} audio failed: {e}")
                     continue
+            version = 1
+            m = re.search(r"_v(\d+)\.[a-z0-9]+$", fn)
+            if m:
+                version = int(m.group(1))
             out_segs.append({
                 "id": s["id"],
                 "start": round(s["start"], 3),
@@ -156,8 +170,8 @@ def build(work: str, bg_mode: str = "demucs", log_fn=print) -> dict:
                 "dst_lang": s["dst_lang"],
                 "audio": fn,
                 "remote_audio": url,
-                "version": 1,
-                "regen": 0,
+                "version": version,
+                "regen": max(0, version - 1),
                 "approved": False,
                 "dirty": False,
                 "text_at_audio": s["dst_text"],
