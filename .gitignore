@@ -27,3 +27,6 @@ venv/
 
 # os
 .DS_Store
+
+# keep the tiny test clip
+!testdata/*.mp4
