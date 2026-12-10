@@ -71,7 +71,8 @@ def main():
             attempt += 1
             try:
                 res = common.dub_chunk(acc, src, meta["src_lang"], meta["dst_lang"],
-                                       name, out, log_fn=print)
+                                       name, out, log_fn=print,
+                                       prompt=meta.get("prompt"))
                 res["index"] = idx
                 # Keep the transcript + segment audio in the same artifact: the
                 # review stage runs later, on another runner, and must not

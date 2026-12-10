@@ -441,7 +441,8 @@ def wait_media(acc: dict, media_id: str, timeout: float = 300) -> None:
     raise RuntimeError("media did not become ready in time")
 
 
-def create_project(acc: dict, media_id: str, src_lang: str, dst_lang: str, name: str) -> str:
+def create_project(acc: dict, media_id: str, src_lang: str, dst_lang: str, name: str,
+                   prompt: Optional[str] = None) -> str:
     h = auth_headers(acc["id_token"])
     attempts = [dst_lang in FREE_LANGS, dst_lang not in FREE_LANGS]
     last = None
@@ -454,7 +455,9 @@ def create_project(acc: dict, media_id: str, src_lang: str, dst_lang: str, name:
             "num_speakers": 1,
             "video_id": media_id,
             "space_id": acc["space_id"],
-            "prompt": None,
+            # Same optional instruction box as the web UI ("formal tone", a
+            # name to keep, pronunciation hints, ...). None = no instruction.
+            "prompt": (prompt or None),
         }
         r = S.post(f"{APP}/api/project/", params={"space_id": acc["space_id"]},
                    headers=h, json=body, timeout=60)
@@ -514,11 +517,12 @@ def download_path(path: str, dest: str) -> str:
 
 
 def dub_chunk(acc: dict, video_path: str, src_lang: str, dst_lang: str,
-              name: str, out_path: str, log_fn=log) -> dict:
+              name: str, out_path: str, log_fn=log,
+              prompt: Optional[str] = None) -> dict:
     media_id, status = upload_media(acc, video_path, name)
     if status != "ready":
         wait_media(acc, media_id)
-    pid = create_project(acc, media_id, src_lang, dst_lang, name)
+    pid = create_project(acc, media_id, src_lang, dst_lang, name, prompt=prompt)
     log_fn(f"  media={media_id[:8]} project={pid[:8]}")
     d = wait_project(acc, pid, log_fn=log_fn)
     download_path(d["translated_video"], out_path)

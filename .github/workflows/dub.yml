@@ -74,6 +74,11 @@ on:
         required: false
         default: 165
         type: number
+      prompt:
+        description: "Optional dubbing instruction for Rask (tone, names, ...) | پرامپت"
+        required: false
+        default: ""
+        type: string
       background:
         description: "Background source | منبع پس‌زمینه"
         required: false
@@ -142,7 +147,8 @@ jobs:
             --dst-lang "${{ inputs.target_lang }}" \
             --max-len "${{ inputs.max_chunk_seconds }}" \
             --budget "${{ inputs.chunk_budget }}" \
-            --max-chunks-per-account "${{ inputs.chunks_per_account }}"
+            --max-chunks-per-account "${{ inputs.chunks_per_account }}" \
+            --prompt "${{ inputs.prompt }}"
 
       - name: Show plan
         run: |

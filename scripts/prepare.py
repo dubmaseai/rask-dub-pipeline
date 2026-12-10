@@ -122,6 +122,8 @@ def main():
     ap.add_argument("--budget", type=float, default=165.0,
                     help="seconds of dubbing per account (free tier is 180s)")
     ap.add_argument("--max-chunks-per-account", type=int, default=3)
+    ap.add_argument("--prompt", default="",
+                    help="optional instruction sent to Rask with every project")
     args = ap.parse_args()
 
     os.makedirs(args.workdir, exist_ok=True)
@@ -155,6 +157,7 @@ def main():
         "source_height": height,
         "chunk_count": len(chunks),
         "group_count": len(groups),
+        "prompt": (args.prompt or "").strip() or None,
     }
     with open(os.path.join(args.workdir, "meta.json"), "w") as f:
         json.dump(meta, f, indent=2, ensure_ascii=False)

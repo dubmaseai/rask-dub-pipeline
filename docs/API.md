@@ -59,6 +59,10 @@ POST https://app.rask.ai/api/project/?space_id=<space>
 }
 ```
 
+- `prompt` is the same optional instruction box as the web UI (tone, names to
+  keep, pronunciation hints). The pipeline accepts it as the `prompt` input and
+  sends it with every chunk project; empty means `null`.
+
 - `free_dubbing` is required to be `true` for free languages (`fa-ir`), and
   `false` for e.g. `pt-pt`. The script tries both.
 - `GET /api/project/{id}?space_id=...` returns status and all output paths.
