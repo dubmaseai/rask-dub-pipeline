@@ -1,0 +1,29 @@
+# local work dirs
+work/
+chunks/
+dubbed/
+*.mp4
+*.mov
+*.mkv
+*.webm
+*.m4a
+*.wav
+*.srt
+*.vtt
+
+# secrets / tokens
+.env
+*.token
+idtoken.txt
+accesstoken.txt
+refreshtoken.txt
+accounts.json
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# os
+.DS_Store

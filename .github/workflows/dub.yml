@@ -1,0 +1,200 @@
+name: Rask chunked dubbing
+
+on:
+  workflow_dispatch:
+    inputs:
+      video_url:
+        description: "Video URL (YouTube/Vimeo/direct .mp4) | لینک ویدیو"
+        required: true
+        type: string
+      target_lang:
+        description: "Target language | زبان مقصد"
+        required: true
+        default: fa-ir
+        type: choice
+        options: [fa-ir, pt-pt, pt-br, es-es, fr-fr, de-de, ar-ae, tr-tr, ru-ru, en-us]
+      source_lang:
+        description: "Source language | زبان مبدأ"
+        required: false
+        default: en
+        type: string
+      quality:
+        description: "Output quality | کیفیت خروجی"
+        required: true
+        default: 1080p
+        type: choice
+        options: [source, 2160p, 1440p, 1080p, 720p, 480p, 360p]
+      parallel:
+        description: "Run account runners at the same time (false = one by one) | اجرای هم‌زمان"
+        required: false
+        default: false
+        type: boolean
+      max_parallel:
+        description: "Max parallel runners (if parallel) | حداکثر رانر همزمان"
+        required: false
+        default: 3
+        type: number
+      auto_signup:
+        description: "Create accounts automatically with emailnator | ساخت خودکار اکانت"
+        required: false
+        default: true
+        type: boolean
+      tag:
+        description: "Release tag (empty = dub-<run_id>) | تگ ریلیز"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rask-dub-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PYTHONUNBUFFERED: "1"
+  RASK_ACCOUNTS: ${{ secrets.RASK_ACCOUNTS }}
+  RASK_PASSWORD: ${{ secrets.RASK_PASSWORD }}
+
+jobs:
+  prepare:
+    name: "Main runner: download + silence-aware chunking"
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      groups: ${{ steps.prep.outputs.groups }}
+      chunk_count: ${{ steps.prep.outputs.chunk_count }}
+      group_count: ${{ steps.prep.outputs.group_count }}
+      duration: ${{ steps.prep.outputs.duration }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install ffmpeg + yt-dlp + python deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          python -m pip install --quiet --upgrade pip
+          pip install --quiet -r requirements.txt
+          pip install --quiet yt-dlp
+
+      - name: Download, chunk and group
+        id: prep
+        run: |
+          python scripts/prepare.py \
+            --url "${{ inputs.video_url }}" \
+            --workdir work \
+            --quality "${{ inputs.quality }}" \
+            --src-lang "${{ inputs.source_lang }}" \
+            --dst-lang "${{ inputs.target_lang }}"
+
+      - name: Show plan
+        run: |
+          echo "chunks=${{ steps.prep.outputs.chunk_count }} groups=${{ steps.prep.outputs.group_count }} duration=${{ steps.prep.outputs.duration }}s"
+          cat work/groups.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: source
+          path: work
+          retention-days: 1
+
+  dub:
+    name: "Account runner ${{ matrix.group.index }}"
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ (inputs.parallel && inputs.max_parallel) || 1 }}
+      matrix:
+        group: ${{ fromJson(needs.prepare.outputs.groups) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install ffmpeg + python deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          python -m pip install --quiet --upgrade pip
+          pip install --quiet -r requirements.txt
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: source
+          path: work
+
+      - name: Dub this account's chunks
+        run: |
+          ARGS=""
+          if [ "${{ inputs.auto_signup }}" = "true" ]; then ARGS="--auto-signup"; fi
+          python scripts/dub_group.py \
+            --workdir work \
+            --group ${{ matrix.group.index }} \
+            $ARGS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dubbed-${{ matrix.group.index }}
+          path: work/dubbed
+          retention-days: 1
+
+  merge:
+    name: "Main runner: merge + release"
+    needs: [prepare, dub]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install ffmpeg + python deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          python -m pip install --quiet --upgrade pip
+          pip install --quiet -r requirements.txt
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: source
+          path: work
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dubbed-*
+          path: work/dubbed
+          merge-multiple: true
+
+      - name: Merge chunks
+        run: |
+          OUT="dubbed_${{ inputs.target_lang }}_${{ inputs.quality }}.mp4"
+          python scripts/merge.py \
+            --workdir work \
+            --quality "${{ inputs.quality }}" \
+            --out "$OUT"
+          echo "OUT=$OUT" >> "$GITHUB_ENV"
+          ls -lh "$OUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ inputs.tag }}"
+          if [ -z "$TAG" ]; then TAG="dub-${{ github.run_id }}"; fi
+          TITLE="Dubbed ${{ inputs.target_lang }} (${{ inputs.quality }})"
+          NOTES="Source: ${{ inputs.video_url }} | chunks: ${{ needs.prepare.outputs.chunk_count }} | accounts: ${{ needs.prepare.outputs.group_count }} | duration: ${{ needs.prepare.outputs.duration }}s"
+          gh release create "$TAG" --title "$TITLE" --notes "$NOTES" || true
+          gh release upload "$TAG" "$OUT" --clobber
+          echo "Release: ${{ github.server_url }}/${{ github.repository }}/releases/tag/$TAG"
