@@ -60,6 +60,10 @@ def download(url: str, dest: str, quality: str) -> None:
         if cookies and os.path.exists(cookies):
             extra += ["--cookies", cookies]
             print("[prepare] using YT_COOKIES_FILE", flush=True)
+        # YouTube now requires solving a JS challenge; without a runtime the
+        # download dies with "The page needs to be reloaded".
+        if shutil.which("node"):
+            extra += ["--js-runtimes", "node"]
         rc = run(["yt-dlp", "-f", fmt, "--merge-output-format", "mp4",
                   "--no-playlist", "--no-progress", "-o", dest] + extra + [url],
                  check=False)

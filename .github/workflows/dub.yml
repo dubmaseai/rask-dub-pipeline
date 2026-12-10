@@ -112,7 +112,7 @@ jobs:
           ffmpeg -version | head -1
           python -m pip install --quiet --upgrade pip
           pip install --quiet -r requirements.txt
-          pip install --quiet yt-dlp
+          pip install --quiet "yt-dlp[default]"
           # optional: YouTube cookies, so yt-dlp is not rejected as a bot
           if [ -n "${YT_COOKIES_B64:-}" ]; then
             printf '%s' "$YT_COOKIES_B64" | base64 -d > "$RUNNER_TEMP/yt_cookies.txt"
