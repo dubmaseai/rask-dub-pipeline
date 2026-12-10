@@ -44,6 +44,11 @@ on:
         required: false
         default: ""
         type: string
+      stop_after_prepare:
+        description: "Test only: stop after the chunking stage | فقط تست برش"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -106,6 +111,7 @@ jobs:
   dub:
     name: "Account runner ${{ matrix.group.index }}"
     needs: prepare
+    if: ${{ !inputs.stop_after_prepare }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
