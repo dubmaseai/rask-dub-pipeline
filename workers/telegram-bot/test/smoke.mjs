@@ -142,6 +142,8 @@ async function tick() {
 
 const message = (text) => ({ message: { chat: { id: 42 }, text, message_id: 1 } });
 const lastTg = (api) => [...tgCalls].reverse().find((c) => c.api === api);
+const lastMsg = () =>
+  [...tgCalls].filter((c) => c.api === "sendMessage" || c.api === "editMessageText").slice(-1)[0];
 
 function makeRun(id, over = {}) {
   const now = new Date().toISOString();
@@ -176,6 +178,16 @@ function makeRun(id, over = {}) {
 }
 
 // ---------------------------------------------------------------------------
+// 1b. /start asks for the link and installs the reply keyboard
+// ---------------------------------------------------------------------------
+{
+  await sendUpdate(message("/start"));
+  const msg = lastTg("sendMessage")?.body;
+  check("start asks for a video link", (msg?.text || "").includes("لینک ویدیو را بفرست"), msg?.text?.slice(0, 60));
+  check("start installs the reply keyboard", !!msg?.reply_markup?.keyboard);
+}
+
+// ---------------------------------------------------------------------------
 // 2. a link dispatches a run with fast settings
 // ---------------------------------------------------------------------------
 {
@@ -191,7 +203,7 @@ function makeRun(id, over = {}) {
   check("review is on", dispatch?.body.inputs.review === "true");
   check("run record stored", !!kv.get("run:123"));
 
-  const msg = lastTg("sendMessage")?.body.text || "";
+  const msg = lastMsg()?.body.text || "";
   check("user got the dispatch message", msg.includes("ران دوبله ثبت شد"), msg.slice(0, 80));
 }
 
@@ -204,7 +216,7 @@ function makeRun(id, over = {}) {
   makeRun(300);
   jobs404 = true;
   await sendUpdate(message("https://example.com/early.mp4"));
-  const msg = lastTg("sendMessage")?.body.text || "";
+  const msg = lastMsg()?.body.text || "";
   check("confirmation survives a 404 on /jobs", msg.includes("ران دوبله ثبت شد"), msg.slice(0, 90));
   check("run still tracked", !!kv.get("run:300"));
   jobs404 = false;
@@ -235,7 +247,7 @@ function makeRun(id, over = {}) {
       document: { file_id: "d" },
     },
   });
-  const msg = lastTg("sendMessage")?.body.text || "";
+  const msg = lastMsg()?.body.text || "";
   check("a link in the caption still dispatches", msg.includes("ران دوبله ثبت شد"), msg.slice(0, 60));
 }
 
@@ -270,6 +282,11 @@ function makeRun(id, over = {}) {
   await tick();
   const edit = lastTg("editMessageText")?.body.text || "";
   check("progress shows finished accounts", edit.includes("1/2"), edit.slice(0, 120));
+
+  const milestone = [...tgCalls].reverse().find(
+    (c) => c.api === "sendMessage" && (c.body.text || "").includes("اکانت 1 از 2"),
+  );
+  check("account milestone is pushed as a notification", !!milestone, "no milestone message");
 
   statuses.set("sha200", [
     {

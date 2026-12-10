@@ -106,6 +106,23 @@ function store(env) {
   return s;
 }
 
+const BTN = {
+  link: "📤 ارسال لینک",
+  status: "📊 وضعیت",
+  settings: "⚙️ تنظیمات",
+  cancel: "❌ لغو",
+};
+
+const MAIN_KEYBOARD = {
+  keyboard: [
+    [{ text: BTN.link }, { text: BTN.status }],
+    [{ text: BTN.settings }, { text: BTN.cancel }],
+  ],
+  resize_keyboard: true,
+  is_persistent: true,
+  input_field_placeholder: "لینک ویدیو را بفرست…",
+};
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -205,6 +222,26 @@ function langLabel(code) {
 // Update handling
 // ---------------------------------------------------------------------------
 async function onUpdate(update, env) {
+  try {
+    return await handleUpdate(update, env);
+  } catch (e) {
+    console.error("update failed", e);
+    const chatId =
+      update?.message?.chat?.id ??
+      update?.callback_query?.message?.chat?.id ??
+      update?.callback_query?.from?.id;
+    if (chatId) {
+      await tg(env, "sendMessage", {
+        chat_id: String(chatId),
+        text: `⚠️ <b>خطای داخلی ربات</b>\n<code>${esc(e.message)}</code>\nدوباره بفرست؛ اگر تکرار شد بگو.`,
+        parse_mode: "HTML",
+        disable_web_page_preview: true,
+      });
+    }
+  }
+}
+
+async function handleUpdate(update, env) {
   if (update.callback_query) return onCallback(update.callback_query, env);
   const msg = update.message;
   if (!msg) return;
@@ -221,6 +258,7 @@ async function onUpdate(update, env) {
 
   // text, or the caption of a media message
   const text = String(msg.text || msg.caption || "").trim();
+  console.log("update", chatId, JSON.stringify(text.slice(0, 140)));
   if (!text) {
     if (msg.video || msg.document || msg.audio || msg.voice || msg.video_note || msg.photo) {
       await tg(env, "sendMessage", {
@@ -233,6 +271,19 @@ async function onUpdate(update, env) {
       });
     }
     return;
+  }
+
+  if (text === BTN.status) return sendStatus(env, chatId);
+  if (text === BTN.settings) return sendSettings(env, chatId, await getCfg(env, chatId));
+  if (text === BTN.cancel) return cancelRun(env, chatId);
+  if (text === BTN.link) {
+    return tg(env, "sendMessage", {
+      chat_id: chatId,
+      text: "📤 لینک ویدیو را بفرست (YouTube / Vimeo / لینک مستقیم <code>.mp4</code>):",
+      parse_mode: "HTML",
+      disable_web_page_preview: true,
+      reply_markup: { force_reply: true, input_field_placeholder: "https://…" },
+    });
   }
 
   if (text.startsWith("/")) return onCommand(env, chatId, text);
@@ -257,6 +308,13 @@ async function onCommand(env, chatId, text) {
 
   switch (cmd) {
     case "/start":
+      return tg(env, "sendMessage", {
+        chat_id: chatId,
+        text: welcomeText(cfg),
+        parse_mode: "HTML",
+        disable_web_page_preview: true,
+        reply_markup: MAIN_KEYBOARD,
+      });
     case "/settings":
       return sendSettings(env, chatId, cfg);
     case "/help":
@@ -342,11 +400,27 @@ async function onCommand(env, chatId, text) {
   }
 }
 
+function welcomeText(cfg) {
+  return [
+    "👋 <b>ربات دوبله‌ی Rask</b>",
+    "",
+    "لینک ویدیو را بفرست تا دوبله شروع شود.",
+    "بعد از هر مرحله گزارش می‌دهم: دانلود/برش، دوبله‌ی هر اکانت، استودیوی بازبینی و لینک دانلود.",
+    "",
+    `⚙️ تنظیم فعلی: <b>${esc(cfg.quality)}</b> · <b>${esc(langLabel(cfg.target_lang))}</b> · ${
+      cfg.fast ? "⚡️ حالت سریع" : "🐢 حالت معمولی"
+    } · پرامپت <b>${cfg.no_prompt ? "خاموش" : cfg.prompt ? "سفارشی" : "پیش‌فرض"}</b>`,
+    "",
+    "دکمه‌های پایین: 📤 ارسال لینک · 📊 وضعیت · ⚙️ تنظیمات · ❌ لغو",
+  ].join("\n");
+}
+
 function helpText() {
   return [
     "<b>ربات دوبله‌ی Rask</b>",
     "",
     "کافی است یک لینک ویدیو بفرستی تا ران گیت‌هاب شروع شود.",
+    "بعد از هر مرحله گزارش می‌فرستم؛ دکمه‌های پایین هم همیشه در دسترس‌اند.",
     "بعد از دوبله، لینک استودیوی بازبینی و در پایان لینک دانلود را می‌فرستم.",
     "",
     "<b>دستورها</b>",
@@ -477,6 +551,9 @@ async function onCallback(cq, env) {
       parse_mode: "HTML",
       reply_markup: menu(cfg),
     });
+  } else if (data === "cancel") {
+    await tg(env, "answerCallbackQuery", { callback_query_id: cq.id });
+    return cancelRun(env, chatId);
   } else if (data === "status") {
     await tg(env, "answerCallbackQuery", { callback_query_id: cq.id });
     return sendStatus(env, chatId);
@@ -527,6 +604,16 @@ async function startRun(env, chatId, videoUrl) {
     background: cfg.background || "demucs",
   };
 
+  // Always answer first: the dispatch + run lookup can take a few seconds and
+  // silence is what makes the bot look broken.
+  const ack = await tg(env, "sendMessage", {
+    chat_id: chatId,
+    text: "⏳ <b>در حال ثبت ران…</b>\n<i>درخواست را به گیت‌هاب می‌فرستم.</i>",
+    parse_mode: "HTML",
+    disable_web_page_preview: true,
+  });
+  let msgId = ack.ok ? ack.result.message_id : null;
+
   const dispatchedAt = Date.now();
   try {
     await gh(env, `/repos/${env.GITHUB_REPO}/actions/workflows/${env.WORKFLOW}/dispatches`, {
@@ -535,23 +622,26 @@ async function startRun(env, chatId, videoUrl) {
     });
   } catch (e) {
     console.error("dispatch failed", e);
-    await tg(env, "sendMessage", {
-      chat_id: chatId,
-      text: `❌ ارسال به گیت‌هاب ناموفق بود:\n<code>${esc(e.message)}</code>`,
-      parse_mode: "HTML",
-    });
+    await editOrSend(
+      env,
+      chatId,
+      msgId,
+      `❌ <b>ارسال به گیت‌هاب ناموفق بود</b>\n<code>${esc(e.message)}</code>`,
+      { inline_keyboard: [[{ text: "🔁 تلاش دوباره", callback_data: "rerun" }]] },
+    );
     return;
   }
 
   const run = await findNewRun(env, dispatchedAt);
   if (!run) {
-    await tg(env, "sendMessage", {
-      chat_id: chatId,
-      text:
-        "⚠️ ران ثبت شد ولی پیدا کردن شناسه‌اش طول کشید.\n" +
+    await editOrSend(
+      env,
+      chatId,
+      msgId,
+      "⚠️ ران ثبت شد ولی شناسه‌اش پیدا نشد.\n" +
         `لیست اجراها: https://github.com/${env.GITHUB_REPO}/actions`,
-      disable_web_page_preview: true,
-    });
+      null,
+    );
     return;
   }
 
@@ -566,14 +656,15 @@ async function startRun(env, chatId, videoUrl) {
     msg_id: null,
     last_text: "",
     review_sent: false,
+    reported: {},
     created_at: Date.now(),
   };
 
   let text;
   try {
-    text = await statusText(env, rec, run, null);
+    text = await reportText(env, rec, run, null);
   } catch (e) {
-    console.error("initial status failed", e.message);
+    console.error("initial report failed", e.message);
     text = [
       "🚀 <b>ران دوبله ثبت شد</b>",
       "",
@@ -582,22 +673,44 @@ async function startRun(env, chatId, videoUrl) {
       `<a href="${esc(run.html_url)}">مشاهده در گیت‌هاب</a>`,
     ].join("\n");
   }
-  const sent = await tg(env, "sendMessage", {
+
+  const keyboard = {
+    inline_keyboard: [
+      [{ text: "📄 صفحه‌ی اجرا", url: run.html_url }],
+      [
+        { text: BTN.status, callback_data: "status" },
+        { text: BTN.cancel, callback_data: "cancel" },
+      ],
+    ],
+  };
+  msgId = await editOrSend(env, chatId, msgId, text, keyboard);
+  rec.msg_id = msgId;
+  rec.last_text = text;
+
+  await store(env).put(`run:${run.id}`, JSON.stringify(rec));
+  await store(env).put(`chat:${chatId}`, JSON.stringify({ run_id: run.id, url: videoUrl }));
+}
+
+async function editOrSend(env, chatId, msgId, text, keyboard) {
+  if (msgId) {
+    const r = await tg(env, "editMessageText", {
+      chat_id: chatId,
+      message_id: msgId,
+      text,
+      parse_mode: "HTML",
+      disable_web_page_preview: true,
+      reply_markup: keyboard || undefined,
+    });
+    if (r.ok) return msgId;
+  }
+  const r = await tg(env, "sendMessage", {
     chat_id: chatId,
     text,
     parse_mode: "HTML",
     disable_web_page_preview: true,
-    reply_markup: {
-      inline_keyboard: [[{ text: "📄 صفحه‌ی اجرا", url: run.html_url }]],
-    },
+    reply_markup: keyboard || undefined,
   });
-  if (sent.ok) {
-    rec.msg_id = sent.result.message_id;
-    rec.last_text = text;
-  }
-
-  await store(env).put(`run:${run.id}`, JSON.stringify(rec));
-  await store(env).put(`chat:${chatId}`, JSON.stringify({ run_id: run.id, url: videoUrl }));
+  return r.ok ? r.result.message_id : null;
 }
 
 async function findNewRun(env, sinceMs) {
@@ -648,7 +761,7 @@ async function pollOne(env, key) {
   const jobs = await fetchJobs(env, rec.run_id);
 
   if (run.status !== "completed") {
-    const text = await statusText(env, rec, run, jobs);
+    const text = await reportText(env, rec, run, jobs);
     if (text !== rec.last_text) {
       rec.last_text = text;
       await store(env).put(key, JSON.stringify(rec));
@@ -665,6 +778,7 @@ async function pollOne(env, key) {
         });
       }
     }
+    await maybeMilestones(env, rec, run, jobs);
     await maybeSendReview(env, rec, run);
     return;
   }
@@ -807,39 +921,84 @@ async function findRelease(env, runId) {
   );
 }
 
-async function statusText(env, rec, run, jobsPayload) {
+async function reportText(env, rec, run, jobsPayload) {
   if (!run) run = await gh(env, `/repos/${env.GITHUB_REPO}/actions/runs/${rec.run_id}`);
   const jobs = jobsPayload ? jobsPayload.jobs || [] : (await fetchJobs(env, rec.run_id)).jobs || [];
 
   const accounts = jobs.filter((j) => j.name.startsWith("Account runner"));
-  const accDone = accounts.filter((j) => j.status === "completed").length;
-  const accFailed = accounts.filter((j) => j.conclusion && j.conclusion !== "success").length;
+  const total = accounts.length;
+  const done = accounts.filter((j) => j.status === "completed").length;
+  const failed = accounts.filter((j) => j.conclusion && j.conclusion !== "success").length;
   const prep = jobs.find((j) => j.name.startsWith("Main runner: download"));
   const review = jobs.find((j) => j.name.startsWith("Review studio"));
   const merge = jobs.find((j) => j.name.startsWith("Main runner: merge"));
 
+  const prepDone = prep?.status === "completed";
+  const prepActive = !!prep && prep.status === "in_progress";
+  const dubbingActive = accounts.some((j) => j.status === "in_progress");
+  const reviewActive = review?.status === "in_progress";
+  const reviewDone = review?.status === "completed";
+  const mergeActive = merge?.status === "in_progress";
+
   let stage;
   if (run.status === "queued") stage = "⏳ در صفِ رانر گیت‌هاب";
-  else if (prep && prep.status !== "completed") stage = "📥 دانلود و برش ویدیو";
-  else if (accounts.some((j) => j.status === "in_progress") || accDone < accounts.length)
-    stage = `🎙 دوبله — ${accDone}/${accounts.length || "?"} اکانت تمام شد${accFailed ? ` (${accFailed} ناموفق)` : ""}`;
-  else if (review && review.status === "in_progress") stage = "🎧 آماده‌سازی استودیو (Demucs روی رانر)";
-  else if (review && review.status === "completed") stage = "🏁 آماده‌سازی خروجی نهایی";
-  else if (merge && merge.status === "in_progress") stage = "🧩 مرج و ساخت خروجی";
+  else if (!prepDone) stage = "📥 دانلود و برش ویدیو";
+  else if (total === 0 || dubbingActive || done < total)
+    stage = `🎙 دوبله — ${done}/${total || "?"} اکانت${failed ? ` (${failed} ناموفق)` : ""}`;
+  else if (reviewActive) stage = "🎧 آماده‌سازی استودیو (Demucs روی رانر)";
+  else if (reviewDone || mergeActive) stage = "🧩 ساخت خروجی نهایی";
   else stage = "🔄 در حال اجرا";
 
+  const icon = (isDone, isActive) => (isDone ? "✅" : isActive ? "🔄" : "⬜️");
   const started = new Date(run.run_started_at || run.created_at).getTime();
   const mins = Math.max(0, Math.round((Date.now() - started) / 60000));
 
+  const header = run.status === "queued" ? "🚀 <b>ران دوبله ثبت شد</b>" : "📊 <b>گزارش ران</b>";
   return [
-    "🚀 <b>ران دوبله ثبت شد</b>",
+    header,
+    `<i>${stage}</i>`,
     "",
-    `کیفیت: <b>${esc(rec.quality)}</b> · زبان: <b>${esc(langLabel(rec.target_lang))}</b>`,
-    `وضعیت: ${stage}`,
-    `زمان: <b>${mins}</b> دقیقه`,
+    `${icon(prepDone, prepActive)} دانلود و برش`,
+    `${icon(total > 0 && done === total, dubbingActive)} دوبله — ${done}/${total || "?"} اکانت`,
+    `${icon(reviewDone, reviewActive)} استودیوی بازبینی`,
+    `${icon(false, mergeActive)} خروجی نهایی و دانلود`,
     "",
-    `<a href="${esc(run.html_url)}">مشاهده در گیت‌هاب</a>`,
+    `🎚 کیفیت <b>${esc(rec.quality)}</b> · 🌐 ${esc(langLabel(rec.target_lang))} · ⏱ <b>${mins}</b> دقیقه`,
+    `<a href="${esc(run.html_url)}">جزئیات در گیت‌هاب</a>`,
   ].join("\n");
+}
+
+async function maybeMilestones(env, rec, run, jobsPayload) {
+  const jobs = jobsPayload?.jobs || [];
+  const accounts = jobs.filter((j) => j.name.startsWith("Account runner"));
+  const total = accounts.length;
+  const done = accounts.filter((j) => j.status === "completed").length;
+  const prep = jobs.find((j) => j.name.startsWith("Main runner: download"));
+
+  rec.reported = rec.reported || {};
+  const lines = [];
+
+  if (prep?.status === "completed" && !rec.reported.prep) {
+    rec.reported.prep = true;
+    lines.push("📥 دانلود و برش تمام شد — نوبت دوبله است.");
+  }
+  if (total > 0 && done > (rec.reported.accounts || 0)) {
+    rec.reported.accounts = done;
+    lines.push(`✅ اکانت ${done} از ${total} تمام شد.`);
+  }
+  if (total > 0 && done === total && !rec.reported.dubbing) {
+    rec.reported.dubbing = true;
+    lines.push("🎙 دوبله‌ی همه‌ی تکه‌ها تمام شد — استودیو/خروجی در حال آماده‌سازی است.");
+  }
+  if (!lines.length) return;
+
+  await store(env).put(`run:${rec.run_id}`, JSON.stringify(rec));
+  await tg(env, "sendMessage", {
+    chat_id: rec.chat_id,
+    text: lines.join("\n") + `\n<a href="${esc(run.html_url)}">جزئیات ران</a>`,
+    parse_mode: "HTML",
+    disable_web_page_preview: true,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -869,7 +1028,7 @@ async function sendStatus(env, chatId) {
   const run = await gh(env, `/repos/${env.GITHUB_REPO}/actions/runs/${rec.run_id}`);
   let text;
   try {
-    text = await statusText(env, rec, run, null);
+    text = await reportText(env, rec, run, null);
   } catch (e) {
     text = `وضعیت: <b>${esc(run.status)}</b>\n<a href="${esc(run.html_url)}">مشاهده در گیت‌هاب</a>`;
   }
@@ -899,4 +1058,4 @@ async function cancelRun(env, chatId) {
 }
 
 // Small hooks so the bot can be smoke-tested without Cloudflare (see test/).
-export const __test = { onUpdate, pollAll, startRun, sendStatus, statusText, findNewRun };
+export const __test = { onUpdate, pollAll, startRun, sendStatus, reportText, findNewRun };
