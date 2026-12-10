@@ -48,6 +48,7 @@ def main():
     todo = group["chunks"]
     print(f"[group {args.group}] chunks={todo} total={group['total_seconds']}s", flush=True)
 
+    used: set = set()
     acc = common.resolve_account(args.group, auto_signup=args.auto_signup,
                                  used=used, log_fn=print)
     used.add(common.account_key(acc))
@@ -55,7 +56,6 @@ def main():
 
     os.makedirs(os.path.join(work, "dubbed"), exist_ok=True)
     results = []
-    used: set = set()
     for idx in todo:
         src = os.path.join(work, "chunks", f"part_{idx:03d}.mp4")
         out = os.path.join(work, "dubbed", f"part_{idx:03d}.mp4")
