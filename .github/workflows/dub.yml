@@ -75,10 +75,15 @@ on:
         default: 165
         type: number
       prompt:
-        description: "Optional dubbing instruction for Rask (tone, names, ...) | پرامپت"
+        description: "Extra dubbing instruction (empty = built-in Persian prompt) | پرامپت"
         required: false
         default: ""
         type: string
+      no_prompt:
+        description: "Disable the instruction entirely (ignore the built-in prompt)"
+        required: false
+        default: false
+        type: boolean
       background:
         description: "Background source | منبع پس‌زمینه"
         required: false
@@ -148,7 +153,7 @@ jobs:
             --max-len "${{ inputs.max_chunk_seconds }}" \
             --budget "${{ inputs.chunk_budget }}" \
             --max-chunks-per-account "${{ inputs.chunks_per_account }}" \
-            --prompt "${{ inputs.prompt }}"
+            --prompt "$PROMPT_TEXT" $EXTRA
 
       - name: Show plan
         run: |

@@ -42,6 +42,13 @@ def main():
         groups = json.load(open(os.path.join(work, "groups.json")))
         meta = json.load(open(os.path.join(work, "meta.json")))
 
+        # the built-in Persian prompt is used when the input is empty
+        from prompts import DEFAULT_PROMPT, resolve_prompt
+        assert meta.get("prompt") == DEFAULT_PROMPT, "default prompt was not forwarded"
+        assert resolve_prompt("") == DEFAULT_PROMPT
+        assert resolve_prompt("  ", no_prompt=True) is None
+        assert resolve_prompt(" informal tone ") == "informal tone"
+
         chunks = manifest["chunks"]
         assert chunks, "no chunks produced"
         for c in chunks:

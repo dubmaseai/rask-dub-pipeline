@@ -21,6 +21,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
 import chunk_video  # noqa: E402
+from prompts import resolve_prompt  # noqa: E402
 
 QUALITY_HEIGHTS = {
     "source": None,
@@ -123,8 +124,15 @@ def main():
                     help="seconds of dubbing per account (free tier is 180s)")
     ap.add_argument("--max-chunks-per-account", type=int, default=3)
     ap.add_argument("--prompt", default="",
-                    help="optional instruction sent to Rask with every project")
+                    help="instruction sent to Rask with every project "
+                         "(empty = the built-in default from prompts.py)")
+    ap.add_argument("--no-prompt", action="store_true",
+                    help="send no instruction at all (Rask default behaviour)")
     args = ap.parse_args()
+
+    prompt = resolve_prompt(args.prompt, no_prompt=args.no_prompt)
+    if prompt and not (args.prompt or "").strip():
+        print("[prepare] using the built-in dubbing prompt", flush=True)
 
     os.makedirs(args.workdir, exist_ok=True)
     source = os.path.join(args.workdir, "source.mp4")
@@ -157,7 +165,7 @@ def main():
         "source_height": height,
         "chunk_count": len(chunks),
         "group_count": len(groups),
-        "prompt": (args.prompt or "").strip() or None,
+        "prompt": prompt,
     }
     with open(os.path.join(args.workdir, "meta.json"), "w") as f:
         json.dump(meta, f, indent=2, ensure_ascii=False)
