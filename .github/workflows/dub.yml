@@ -75,7 +75,9 @@ permissions:
   contents: write
 
 concurrency:
-  group: rask-dub-${{ github.ref }}
+  # One run per *dispatch*, not per branch: a review session can stay open for
+  # hours, and it must never block the next video's run.
+  group: rask-dub-${{ github.ref }}-${{ github.run_id }}
   cancel-in-progress: false
 
 env:
