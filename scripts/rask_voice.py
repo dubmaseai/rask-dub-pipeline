@@ -14,6 +14,7 @@ always downloaded immediately.
 """
 from __future__ import annotations
 
+import json
 import os
 import time
 from typing import Optional
@@ -89,11 +90,19 @@ def _h(acc: dict) -> dict:
 # ---------------------------------------------------------------------------
 # transcript
 # ---------------------------------------------------------------------------
-def get_transcript(acc: dict, project_id: str) -> list[dict]:
-    r = common.S.get(f"{common.APP}/api/project/{project_id}/transcript",
-                     params={"space_id": acc["space_id"]}, headers=_h(acc), timeout=60)
-    r.raise_for_status()
-    return r.json().get("segments", [])
+def get_transcript(acc: dict, project_id: str, attempts: int = 6) -> list[dict]:
+    """Read the transcript, retrying Rask's transient 5xx answers."""
+    url = f"{common.APP}/api/project/{project_id}/transcript"
+    for auth_try in range(2):
+        r = common.request_retry("GET", url, headers=_h(acc),
+                                 params={"space_id": acc["space_id"]},
+                                 timeout=60, attempts=attempts)
+        if r.status_code in (401, 403) and auth_try == 0:
+            acc["id_token"] = None  # force a token refresh on the next attempt
+            continue
+        r.raise_for_status()
+        return r.json().get("segments", [])
+    raise RuntimeError("transcript request unauthorized after token refresh")
 
 
 def shaped_segments(acc: dict, project_id: str) -> list[dict]:
@@ -150,9 +159,9 @@ def regenerate_segment(acc: dict, project_id: str, seg_id: str, old_audio: Optio
     """
     import hashlib
 
-    r = common.S.post(f"{common.APP}/api/project/{project_id}/preview_voiceover",
-                      params={"space_id": acc["space_id"]}, headers=_h(acc),
-                      json={"segment_ids": [seg_id]}, timeout=60)
+    r = common.request_retry("POST", f"{common.APP}/api/project/{project_id}/preview_voiceover",
+                             params={"space_id": acc["space_id"]}, headers=_h(acc),
+                             json_body={"segment_ids": [seg_id]}, timeout=60)
     if r.status_code not in (200, 201, 202):
         raise RuntimeError(f"preview_voiceover failed: {r.status_code} {r.text[:300]}")
 
@@ -166,7 +175,12 @@ def regenerate_segment(acc: dict, project_id: str, seg_id: str, old_audio: Optio
     last_url = old_audio
     while time.time() < started + timeout:
         time.sleep(poll)
-        for s in shaped_segments(acc, project_id):
+        try:
+            current = shaped_segments(acc, project_id)
+        except Exception as e:  # transient Rask error while polling
+            print(f"  [regen] poll failed, retrying: {e}", flush=True)
+            continue
+        for s in current:
             if s["id"] != seg_id:
                 continue
             url = s.get("audio_url") or ""
@@ -209,3 +223,46 @@ def download(url: str, dest: str) -> str:
                 if chunk:
                     f.write(chunk)
     return dest
+
+
+def save_chunk_assets(acc: dict, project_id: str, out_dir: str, index: int) -> str:
+    """
+    Persist the transcript and the segment audio next to the dubbed video.
+
+    The review stage runs on a different runner, often half an hour later:
+    the per-segment presigned links expire in ~1h and Rask sometimes answers
+    502. Keeping a copy inside the account runner's artifact removes both
+    dependencies, so the studio can always be built from local files.
+    """
+    segs = shaped_segments(acc, project_id)
+    audio_dir = os.path.join(out_dir, "seg_audio")
+    os.makedirs(audio_dir, exist_ok=True)
+    keep = []
+    for s in segs:
+        url = s.get("audio_url") or ""
+        name = ""
+        if url:
+            ext = ".wav" if ".wav" in url.split("?")[0].lower() else ".mp3"
+            name = f"{s['id']}{ext}"
+            dest = os.path.join(audio_dir, name)
+            if not (os.path.exists(dest) and os.path.getsize(dest) > 500):
+                try:
+                    download(url, dest)
+                except Exception as e:
+                    print(f"  [warn] segment audio {s['id']} failed: {e}", flush=True)
+                    name = ""
+        keep.append({
+            "id": s["id"],
+            "start": s["start"],
+            "end": s["end"],
+            "src_text": s["src_text"],
+            "dst_text": s["dst_text"],
+            "dst_lang": s["dst_lang"],
+            "audio": name,
+            "remote_audio": url,
+        })
+    path = os.path.join(out_dir, f"segments_{int(index):03d}.json")
+    with open(path, "w") as f:
+        json.dump({"index": int(index), "project_id": project_id, "segments": keep},
+                  f, ensure_ascii=False, indent=2)
+    return path

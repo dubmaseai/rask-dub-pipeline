@@ -240,9 +240,14 @@ jobs:
 
       - name: Build review state (segment audio + transcripts)
         run: |
-          python scripts/review_build.py \
-            --workdir work \
-            --background "${{ inputs.background }}"
+          for i in 1 2 3; do
+            python scripts/review_build.py \
+              --workdir work \
+              --background "${{ inputs.background }}" && break
+            echo "::warning::review build attempt $i failed, retrying in 20s"
+            sleep 20
+            [ "$i" = 3 ] && exit 1
+          done
 
       - name: Open the studio and wait for the final merge
         env:

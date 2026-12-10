@@ -20,6 +20,7 @@ import glob
 import json
 import os
 import re
+import shutil
 import sys
 import time
 
@@ -137,13 +138,36 @@ def build(work: str, bg_mode: str = "demucs", log_fn=print) -> dict:
         if not acc:
             raise SystemExit(f"no credentials for account {email!r} (add it to RASK_ACCOUNTS)")
         log_fn(f"[review] chunk {p['index']}: project {p['project_id']} ({email})")
-        segs = rask_voice.shaped_segments(acc, p["project_id"])
+        # The account runner saved the transcript + segment audio inside the
+        # artifact, so the usual path is fully local (no API, no expiring URLs).
+        segs = None
+        saved = os.path.join(work, "dubbed", f"segments_{int(p['index']):03d}.json")
+        if os.path.exists(saved):
+            try:
+                data = load(saved, {}) or {}
+                segs = data.get("segments") or []
+                if segs:
+                    log_fn(f"  transcript from artifact ({len(segs)} segments)")
+                else:
+                    segs = None
+            except Exception as e:
+                log_fn(f"  [warn] saved transcript unreadable: {e}")
+                segs = None
+        if segs is None:
+            log_fn("  fetching transcript from Rask ...")
+            segs = rask_voice.shaped_segments(acc, p["project_id"])
 
         out_segs = []
         for i, s in enumerate(segs):
-            url = s.get("audio_url") or ""
+            url = s.get("audio_url") or s.get("remote_audio") or ""
+            local = ""
+            if s.get("audio"):
+                cand = os.path.join(work, "dubbed", "seg_audio", s["audio"])
+                if os.path.exists(cand) and os.path.getsize(cand) > 500:
+                    local = cand
             ext = ".mp3"
-            if ".wav" in url.split("?")[0].lower():
+            if (url.split("?")[0].lower().endswith(".wav")
+                    or local.lower().endswith(".wav")):
                 ext = ".wav"
             fn = os.path.join(audio_dir, f"{s['id']}{ext}")
             # A previous run (or a local review) may already hold a newer take.
@@ -151,7 +175,13 @@ def build(work: str, bg_mode: str = "demucs", log_fn=print) -> dict:
                            key=lambda p: os.path.getmtime(p))
             if older and os.path.getsize(older[-1]) >= 500:
                 fn = older[-1]
+            elif local:
+                if not os.path.exists(fn) or os.path.getsize(fn) < 500:
+                    shutil.copy2(local, fn)
             elif not os.path.exists(fn) or os.path.getsize(fn) < 500:
+                if not url:
+                    log_fn(f"  [warn] segment {i} has no audio")
+                    continue
                 try:
                     rask_voice.download(url, fn)
                 except Exception as e:

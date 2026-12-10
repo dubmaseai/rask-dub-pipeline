@@ -16,6 +16,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(__file__))
 import common  # noqa: E402
+import rask_voice  # noqa: E402
 
 
 def load_json(path):
@@ -72,6 +73,15 @@ def main():
                 res = common.dub_chunk(acc, src, meta["src_lang"], meta["dst_lang"],
                                        name, out, log_fn=print)
                 res["index"] = idx
+                # Keep the transcript + segment audio in the same artifact: the
+                # review stage runs later, on another runner, and must not
+                # depend on presigned URLs (1h) or on Rask being up.
+                try:
+                    rask_voice.save_chunk_assets(acc, res["project_id"],
+                                                 os.path.join(work, "dubbed"), idx)
+                    print(f"[group {args.group}] part {idx} transcript saved", flush=True)
+                except Exception as e:
+                    print(f"[group {args.group}] [warn] transcript save failed: {e}", flush=True)
                 results.append(res)
                 print(f"[group {args.group}] part {idx} done -> {out}", flush=True)
                 break

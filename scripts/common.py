@@ -58,6 +58,42 @@ def json_call(method: str, url: str, *, headers: Optional[dict] = None,
                      params=params, timeout=timeout)
 
 
+RETRY_STATUS = {429, 500, 502, 503, 504}
+
+
+def request_retry(method: str, url: str, *, headers: Optional[dict] = None,
+                  json_body: Any = None, params: Optional[dict] = None,
+                  timeout: int = DEFAULT_TIMEOUT, attempts: int = 6,
+                  backoff: float = 4.0, log_fn=log) -> requests.Response:
+    """HTTP call that survives Rask's transient 502/503/429 hiccups.
+
+    Rask's API sporadically answers 502 Bad Gateway for a few seconds. Losing
+    the whole run to that (the review stage starts ~25 min after the dubbing
+    finished) is not acceptable, so we back off and retry.
+    """
+    delay = backoff
+    last_exc: Optional[Exception] = None
+    r: Optional[requests.Response] = None
+    for attempt in range(1, attempts + 1):
+        try:
+            r = json_call(method, url, headers=headers, json_body=json_body,
+                          params=params, timeout=timeout)
+        except requests.RequestException as exc:
+            last_exc = exc
+            log_fn(f"  [http] {method} {url} attempt {attempt}/{attempts}: {exc}")
+        else:
+            if r.status_code not in RETRY_STATUS:
+                return r
+            log_fn(f"  [http] {method} {url} attempt {attempt}/{attempts}: "
+                   f"{r.status_code} {r.text[:120]}")
+        if attempt < attempts:
+            time.sleep(min(delay, 20))
+            delay *= 2
+    if r is not None:
+        return r
+    raise RuntimeError(f"{method} {url} failed after {attempts} attempts: {last_exc}")
+
+
 def auth_headers(id_token: str) -> dict:
     return {"authorization": f"Bearer {id_token}", "origin": APP}
 
