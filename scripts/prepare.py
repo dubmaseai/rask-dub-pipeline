@@ -60,7 +60,12 @@ def download(url: str, dest: str, quality: str) -> None:
         cookies = os.environ.get("YT_COOKIES_FILE")
         if cookies and os.path.exists(cookies):
             extra += ["--cookies", cookies]
-            print("[prepare] using YT_COOKIES_FILE", flush=True)
+            try:
+                with open(cookies, encoding="utf-8", errors="ignore") as fh:
+                    n = sum(1 for line in fh if "youtube.com" in line)
+            except OSError:
+                n = -1
+            print(f"[prepare] using YT_COOKIES_FILE ({n} youtube cookies)", flush=True)
         # YouTube now requires solving a JS challenge; without a runtime the
         # download dies with "The page needs to be reloaded".
         if shutil.which("node"):
@@ -75,9 +80,10 @@ def download(url: str, dest: str, quality: str) -> None:
     if not direct:
         raise SystemExit(
             "could not download this link. YouTube often blocks datacenter IPs "
-            "with 'Sign in to confirm you\'re not a bot'. Fix: add a secret named "
-            "YT_COOKIES_B64 (base64 of a cookies.txt exported from a logged-in "
-            "browser), or upload the file yourself and pass a direct .mp4 URL."
+            "with 'Sign in to confirm you\'re not a bot'. Fix: export a fresh "
+            "cookies.txt from a logged-in browser and send it to the Telegram "
+            "bot as a file (it hands a one-time copy to the runner), or upload "
+            "the video yourself and pass a direct .mp4 URL."
         )
 
     import requests

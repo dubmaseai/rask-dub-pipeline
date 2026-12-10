@@ -22,6 +22,7 @@ function check(name, cond, extra = "") {
 // ---------------------------------------------------------------------------
 const tgCalls = [];
 const ghCalls = [];
+const tgFiles = new Map();
 
 const runs = new Map();
 const jobs = new Map();
@@ -38,8 +39,15 @@ globalThis.fetch = async (url, init = {}) => {
   const body = init.body ? JSON.parse(init.body) : null;
 
   if (u.hostname === "api.telegram.org") {
+    if (u.pathname.startsWith("/file/bot")) {
+      const id = u.pathname.split("/").pop().replace(/\.[^.]+$/, "");
+      return new Response(tgFiles.get(id) ?? "", { status: 200 });
+    }
     const api = u.pathname.split("/").pop();
     tgCalls.push({ api, body });
+    if (api === "getFile") {
+      return json({ ok: true, result: { file_path: `documents/${body.file_id}.txt` } });
+    }
     if (api === "sendMessage") return json({ ok: true, result: { message_id: 100 + tgCalls.length } });
     return json({ ok: true, result: true });
   }
@@ -264,6 +272,54 @@ function makeRun(id, over = {}) {
   check("custom prompt forwarded", dispatch?.body.inputs.prompt === "لحن صمیمی و خودی");
   kv.clear();
   runs.clear();
+}
+
+// ---------------------------------------------------------------------------
+// 3b. cookies.txt upload -> a one-time link for the run -> cleanup
+// ---------------------------------------------------------------------------
+{
+  const cookieTxt = [
+    "# Netscape HTTP Cookie File",
+    ".youtube.com\tTRUE\t/\tTRUE\t1999999999\tSID\tabc",
+    ".youtube.com\tTRUE\t/\tTRUE\t1999999999\tHSID\tdef",
+    ".google.com\tTRUE\t/\tTRUE\t1999999999\tNID\tghi",
+  ].join("\n");
+  tgFiles.set("doc1", cookieTxt);
+
+  await sendUpdate({
+    message: {
+      message_id: 9,
+      chat: { id: 42 },
+      document: { file_id: "doc1", file_name: "cookies.txt", mime_type: "text/plain", file_size: 300 },
+    },
+  });
+  check("cookies stored", kv.get("cookies:main") === cookieTxt, (kv.get("cookies:main") || "").slice(0, 20));
+  check("cookies confirmation", (lastMsg()?.body.text || "").includes("کوکی یوتیوب ذخیره شد"));
+
+  const r = makeRun(250);
+  await sendUpdate(message("https://example.com/cookie-run.mp4"));
+  const dispatch = [...ghCalls].reverse().find((c) => c.method === "POST" && c.path.endsWith("/dispatches"));
+  const url = dispatch?.body.inputs.cookies_url || "";
+  check("run carries a cookie url", /^https:\/\/bot\.example\/cookies\/[a-f0-9]{32}$/.test(url), url);
+  const token = url.split("/").pop();
+
+  const res = await worker.fetch(new Request(url), env, ctx);
+  check("cookie endpoint serves the file", res.ok && (await res.text()) === cookieTxt);
+  const missing = await worker.fetch(new Request("https://bot.example/cookies/deadbeefdeadbeef"), env, ctx);
+  check("unknown token is a 404", missing.status === 404);
+
+  r.status = "completed";
+  r.conclusion = "failure";
+  jobs.set(250, [
+    { id: 9001, name: "Main runner: download + silence-aware chunking", status: "completed", conclusion: "failure" },
+  ]);
+  await tick();
+  check("cookie token cleaned up", !kv.get(`cookies:tok:${token}`));
+  check("cookie run cleaned up", !kv.get("run:250"));
+
+  kv.clear();
+  runs.clear();
+  jobs.clear();
 }
 
 // ---------------------------------------------------------------------------

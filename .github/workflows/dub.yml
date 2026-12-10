@@ -90,6 +90,11 @@ on:
         default: demucs
         type: choice
         options: [demucs, source, none]
+      cookies_url:
+        description: "One-time URL with YouTube cookies, set by the bot | کوکی موقت ربات"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -125,6 +130,8 @@ jobs:
           python-version: "3.11"
 
       - name: Install ffmpeg + yt-dlp + python deps
+        env:
+          BOT_COOKIES_URL: ${{ inputs.cookies_url }}
         run: |
           if ! command -v ffmpeg >/dev/null 2>&1; then
             sudo apt-get update || sudo apt-get update
@@ -134,11 +141,24 @@ jobs:
           python -m pip install --quiet --upgrade pip
           pip install --quiet -r requirements.txt
           pip install --quiet "yt-dlp[default]"
-          # optional: YouTube cookies, so yt-dlp is not rejected as a bot
+          # optional: YouTube cookies, so yt-dlp is not rejected as a bot.
+          # The bot hands out a fresher copy through a one-time URL; the secret
+          # stays as a fallback for manual dispatches.
           if [ -n "${YT_COOKIES_B64:-}" ]; then
             printf '%s' "$YT_COOKIES_B64" | base64 -d > "$RUNNER_TEMP/yt_cookies.txt"
             echo "YT_COOKIES_FILE=$RUNNER_TEMP/yt_cookies.txt" >> "$GITHUB_ENV"
-            echo "yt-dlp: cookies loaded"
+            echo "yt-dlp: cookies loaded from the secret"
+          fi
+          if [ -n "${BOT_COOKIES_URL:-}" ]; then
+            if curl -fsS --max-time 30 "$BOT_COOKIES_URL" -o "$RUNNER_TEMP/bot_cookies.txt" \
+               && [ -s "$RUNNER_TEMP/bot_cookies.txt" ]; then
+              mv "$RUNNER_TEMP/bot_cookies.txt" "$RUNNER_TEMP/yt_cookies.txt"
+              echo "YT_COOKIES_FILE=$RUNNER_TEMP/yt_cookies.txt" >> "$GITHUB_ENV"
+              echo "yt-dlp: cookies loaded from the bot ($(grep -c youtube.com "$RUNNER_TEMP/yt_cookies.txt" || true) youtube lines)"
+            else
+              rm -f "$RUNNER_TEMP/bot_cookies.txt"
+              echo "yt-dlp: bot cookies unavailable, using the secret if present"
+            fi
           fi
 
       - name: Download, chunk and group

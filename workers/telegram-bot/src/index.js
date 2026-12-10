@@ -140,8 +140,21 @@ export default {
       } catch {
         return new Response("bad request", { status: 400 });
       }
-      ctx.waitUntil(onUpdate(update, env).catch((e) => console.error("update failed", e)));
+      const origin = new URL(request.url).origin;
+      ctx.waitUntil(onUpdate(update, env, origin).catch((e) => console.error("update failed", e)));
       return new Response("ok");
+    }
+
+    // One-time cookie handoff: the runner fetches this URL during prepare.
+    if (request.method === "GET" && url.pathname.startsWith("/cookies/")) {
+      const token = url.pathname.slice("/cookies/".length);
+      const rec = /^[a-f0-9]{16,64}$/.test(token)
+        ? await store(env).get(`cookies:tok:${token}`, "json")
+        : null;
+      if (!rec) return new Response("not found", { status: 404 });
+      return new Response(rec.text, {
+        headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" },
+      });
     }
 
     return new Response("not found", { status: 404 });
@@ -231,9 +244,9 @@ function langLabel(code) {
 // ---------------------------------------------------------------------------
 // Update handling
 // ---------------------------------------------------------------------------
-async function onUpdate(update, env) {
+async function onUpdate(update, env, origin) {
   try {
-    return await handleUpdate(update, env);
+    return await handleUpdate(update, env, origin);
   } catch (e) {
     console.error("update failed", e);
     const chatId =
@@ -251,8 +264,8 @@ async function onUpdate(update, env) {
   }
 }
 
-async function handleUpdate(update, env) {
-  if (update.callback_query) return onCallback(update.callback_query, env);
+async function handleUpdate(update, env, origin) {
+  if (update.callback_query) return onCallback(update.callback_query, env, origin);
   const msg = update.message;
   if (!msg) return;
 
@@ -269,6 +282,9 @@ async function handleUpdate(update, env) {
   // text, or the caption of a media message
   const text = String(msg.text || msg.caption || "").trim();
   console.log("update", chatId, JSON.stringify(text.slice(0, 140)));
+  // a cookies.txt exported from the browser (Telegram documents are small here)
+  if (msg.document && (await maybeCookieUpload(env, chatId, msg.document))) return;
+
   if (!text) {
     if (msg.video || msg.document || msg.audio || msg.voice || msg.video_note || msg.photo) {
       await tg(env, "sendMessage", {
@@ -308,7 +324,7 @@ async function handleUpdate(update, env) {
     });
     return;
   }
-  await startRun(env, chatId, url);
+  await startRun(env, chatId, url, origin);
 }
 
 async function onCommand(env, chatId, text) {
@@ -392,6 +408,33 @@ async function onCommand(env, chatId, text) {
       await setCfg(env, chatId, cfg);
       return sendSettings(env, chatId, cfg, cfg.fast ? "⚡️ حالت سریع روشن شد" : "🐢 حالت سریع خاموش شد");
     }
+    case "/cookies": {
+      const raw = await store(env).get("cookies:main");
+      if (!raw) {
+        return tg(env, "sendMessage", {
+          chat_id: chatId,
+          text: [
+            "🍪 کوکی یوتیوب ذخیره نشده.",
+            "",
+            "یک <code>cookies.txt</code> از مرورگر export کن (افزونه‌ی «Get cookies.txt LOCALLY») و همین‌جا به‌صورت فایل بفرست.",
+          ].join("\n"),
+          parse_mode: "HTML",
+        });
+      }
+      const at = Number(await store(env).get("cookies:main:at")) || 0;
+      const p = parseCookies(raw);
+      return tg(env, "sendMessage", {
+        chat_id: chatId,
+        text: [
+          "🍪 <b>کوکی یوتیوب ذخیره شده</b>",
+          `${p.yt} کوکی youtube.com · ${p.rows} خط`,
+          `ذخیره‌شده: ${ageText(at)}`,
+          "",
+          "برای تازه‌کردن، یک cookies.txt جدید بفرست.",
+        ].join("\n"),
+        parse_mode: "HTML",
+      });
+    }
     case "/id":
       return tg(env, "sendMessage", {
         chat_id: chatId,
@@ -408,6 +451,82 @@ async function onCommand(env, chatId, text) {
         text: "دستور ناشناخته. /help",
       });
   }
+}
+
+const randomToken = () => crypto.randomUUID().replace(/-/g, "");
+
+/** Netscape cookies.txt: tab separated, comments start with #. */
+function parseCookies(raw) {
+  const rows = String(raw || "")
+    .split(/\r?\n/)
+    .filter((l) => l && !l.startsWith("#") && l.split("\t").length >= 6);
+  const yt = rows.filter((l) => /youtube\.com/.test(l));
+  return { ok: rows.length > 0 && yt.length > 0, rows: rows.length, yt: yt.length };
+}
+
+function ageText(ms) {
+  const mins = Math.max(0, Math.round((Date.now() - ms) / 60000));
+  if (mins < 60) return `${mins} دقیقه پیش`;
+  const hours = Math.round(mins / 60);
+  if (hours < 48) return `${hours} ساعت پیش`;
+  return `${Math.round(hours / 24)} روز پیش`;
+}
+
+async function maybeCookieUpload(env, chatId, doc) {
+  const name = String(doc.file_name || "").toLowerCase();
+  const mime = String(doc.mime_type || "");
+  const textish = name.endsWith(".txt") || name.endsWith(".json") || mime.startsWith("text/");
+  if (!textish) return false;
+
+  if ((doc.file_size || 0) > 2_000_000) {
+    await tg(env, "sendMessage", {
+      chat_id: chatId,
+      text: "🍪 فایل کوکی باید کوچک باشد (cookies.txt معمولاً چند کیلوبایت است).",
+    });
+    return true;
+  }
+
+  const got = await tg(env, "getFile", { file_id: doc.file_id });
+  if (!got.ok || !got.result?.file_path) {
+    await tg(env, "sendMessage", {
+      chat_id: chatId,
+      text: "نتوانستم فایل را از تلگرام بگیرم. دوباره بفرست.",
+    });
+    return true;
+  }
+
+  const res = await fetch(`${TG_API}/file/bot${env.TELEGRAM_BOT_TOKEN}/${got.result.file_path}`);
+  const raw = await res.text();
+  const parsed = parseCookies(raw);
+  if (!parsed.ok) {
+    await tg(env, "sendMessage", {
+      chat_id: chatId,
+      text: [
+        "این فایل، کوکی یوتیوب نبود.",
+        "",
+        "باید یک <code>cookies.txt</code> با فرمت Netscape باشد (خروجی افزونه‌ی «Get cookies.txt LOCALLY»).",
+        "کوکی <code>youtube.com</code> لازم است؛ فایل فعلی کوکی یوتیوب نداشت.",
+      ].join("\n"),
+      parse_mode: "HTML",
+    });
+    return true;
+  }
+
+  await store(env).put("cookies:main", raw);
+  await store(env).put("cookies:main:at", String(Date.now()));
+  await tg(env, "sendMessage", {
+    chat_id: chatId,
+    text: [
+      "✅ <b>کوکی یوتیوب ذخیره شد</b>",
+      "",
+      `${parsed.yt} کوکی برای <code>youtube.com</code> (از ${parsed.rows} خط).`,
+      "از این به بعد هر ران، همین کوکی را تازه به رانر می‌دهد.",
+      "",
+      "⚠️ اگر در مرورگر همان اکانت را باز کنی، یوتیوب کوکی را می‌چرخاند و این فایل باطل می‌شود. اگر ران با خطای «Sign in to confirm you’re not a bot» خورد، یک cookies.txt تازه بفرست.",
+    ].join("\n"),
+    parse_mode: "HTML",
+  });
+  return true;
 }
 
 function welcomeText(cfg) {
@@ -441,6 +560,7 @@ function helpText() {
     "/quality 720p|1080p|source",
     "/lang fa-ir|en-us|...",
     "/fast on|off — یک تکه در هر اکانت (سریع‌تر)",
+    "/cookies — وضعیت کوکی یوتیوب (فایل cookies.txt را بفرست)",
     "/id — شناسه‌ی چت (برای محدود کردن ربات)",
     "/status — وضعیت ران جاری",
     "/cancel — لغو ران جاری",
@@ -505,7 +625,7 @@ async function sendSettings(env, chatId, cfg, note = "") {
   });
 }
 
-async function onCallback(cq, env) {
+async function onCallback(cq, env, origin) {
   const chatId = String(cq.message?.chat?.id ?? cq.from?.id);
   if (!(await allowed(env, chatId))) {
     await tg(env, "answerCallbackQuery", { callback_query_id: cq.id, text: "⛔️ دسترسی نداری" });
@@ -575,7 +695,7 @@ async function onCallback(cq, env) {
     if (!last?.url) {
       return tg(env, "sendMessage", { chat_id: chatId, text: "لینکی برای اجرای مجدد ذخیره نشده؛ یک لینک بفرست." });
     }
-    return startRun(env, chatId, last.url);
+    return startRun(env, chatId, last.url, origin);
   } else {
     await tg(env, "answerCallbackQuery", { callback_query_id: cq.id });
     return;
@@ -594,8 +714,24 @@ async function onCallback(cq, env) {
 // ---------------------------------------------------------------------------
 // Dispatch a run
 // ---------------------------------------------------------------------------
-async function startRun(env, chatId, videoUrl) {
+async function startRun(env, chatId, videoUrl, origin) {
   const cfg = await getCfg(env, chatId);
+
+  // Hand the runner a one-time link to the stored cookies.txt. They never go
+  // into an input (public logs) and the token is deleted when the run ends.
+  const cookieText = await store(env).get("cookies:main");
+  const cookieAt = Number(await store(env).get("cookies:main:at")) || 0;
+  let cookiesUrl = "";
+  let cookiesToken = "";
+  if (cookieText && origin) {
+    cookiesToken = randomToken();
+    await store(env).put(
+      `cookies:tok:${cookiesToken}`,
+      JSON.stringify({ at: Date.now(), text: cookieText }),
+    );
+    cookiesUrl = `${origin}/cookies/${cookiesToken}`;
+  }
+
   const inputs = {
     video_url: videoUrl,
     target_lang: cfg.target_lang,
@@ -614,13 +750,16 @@ async function startRun(env, chatId, videoUrl) {
     prompt: cfg.prompt || "",
     no_prompt: cfg.no_prompt ? "true" : "false",
     background: cfg.background || "demucs",
+    cookies_url: cookiesUrl,
   };
 
   // Always answer first: the dispatch + run lookup can take a few seconds and
   // silence is what makes the bot look broken.
   const ack = await tg(env, "sendMessage", {
     chat_id: chatId,
-    text: "⏳ <b>در حال ثبت ران…</b>\n<i>درخواست را به گیت‌هاب می‌فرستم.</i>",
+    text: cookieText
+      ? `⏳ <b>در حال ثبت ران…</b>\n🍪 کوکی یوتیوب پیوست شد (${ageText(cookieAt)}).`
+      : "⏳ <b>در حال ثبت ران…</b>\n<i>درخواست را به گیت‌هاب می‌فرستم.</i>",
     parse_mode: "HTML",
     disable_web_page_preview: true,
   });
@@ -669,6 +808,7 @@ async function startRun(env, chatId, videoUrl) {
     last_text: "",
     review_sent: false,
     reported: {},
+    cookies_token: cookiesToken,
     created_at: Date.now(),
   };
 
@@ -751,6 +891,17 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // Polling
 // ---------------------------------------------------------------------------
 async function pollAll(env) {
+  // a dispatch that never produced a run leaves its one-time token behind
+  try {
+    const toks = await store(env).list({ prefix: "cookies:tok:" });
+    for (const k of toks.keys) {
+      const v = await store(env).get(k.name, "json");
+      if (!v || Date.now() - (v.at || 0) > 6 * 3600 * 1000) await store(env).delete(k.name);
+    }
+  } catch (e) {
+    console.error("cookie sweep failed", e.message);
+  }
+
   let cursor;
   do {
     const page = await store(env).list({ prefix: "run:", cursor });
@@ -832,11 +983,13 @@ async function pollOne(env, key) {
     ].join("\n");
   } else {
     const failed = jobs ? failedJobs(jobs.jobs) : [];
+    const hint = await diagnoseFailure(env, jobs);
     text = [
       "❌ <b>اجرا ناموفق بود</b>",
       "",
       `نتیجه: <code>${esc(run.conclusion)}</code>`,
       failed.length ? `جاب‌های ناموفق: ${failed.map((n) => `<code>${esc(n)}</code>`).join("، ")}` : "",
+      hint ? `\n💡 ${hint}` : "",
       "",
       "لاگ را در صفحه‌ی اجرا ببین.",
     ]
@@ -857,6 +1010,7 @@ async function pollOne(env, key) {
     // work, so drop the record instead of polling it until the end of time.
     console.error("final send is fatal, dropping", key, sent.description);
     await store(env).delete(key);
+    if (rec.cookies_token) await store(env).delete(`cookies:tok:${rec.cookies_token}`);
     return;
   }
 
@@ -870,6 +1024,7 @@ async function pollOne(env, key) {
       });
     }
     await store(env).delete(key);
+    if (rec.cookies_token) await store(env).delete(`cookies:tok:${rec.cookies_token}`);
     const chat = await store(env).get(`chat:${rec.chat_id}`, "json");
     if (chat && String(chat.run_id) === String(rec.run_id)) {
       await store(env).put(
@@ -901,6 +1056,61 @@ const FATAL_TG = [
 function isFatalTg(res) {
   const d = String(res?.description || "").toLowerCase();
   return res?.error_code === 403 || FATAL_TG.some((t) => d.includes(t));
+}
+
+const FAIL_HINTS = [
+  [
+    /sign in to confirm you.?re not a bot|cookies are no longer valid|failed to decrypt with dpapi/i,
+    "یوتیوب رانر را به‌عنوان ربات شناخت (کوکی نامعتبر/چرخیده). یک <code>cookies.txt</code> تازه از مرورگر export کن و همین‌جا به‌صورت فایل بفرست؛ ربات خودش به رانر می‌دهد. برای اینکه کوکی زودتر باطل نشود، در همان مرورگر روی youtube.com لاگین نمان (یا از پروفایل جدا استفاده کن).",
+  ],
+  [
+    /private video|video unavailable|removed by the uploader|has been removed/i,
+    "ویدیو خصوصی/حذف شده یا در دسترس نیست؛ لینک دیگری بده.",
+  ],
+  [
+    /not available in your country|geo.?restricted|blocked it in your country/i,
+    "ویدیو برای محدوده‌ی رانر محدود شده (geo-block)؛ لینک مستقیم یا فایل بده.",
+  ],
+  [
+    /http error 40[34]|forbidden|not found/i,
+    "لینک مستقیم 403/404 داد؛ لینک منقضی شده یا دسترسی لازم دارد.",
+  ],
+  [/no space left on device/i, "فضای دیسک رانر تمام شد؛ ویدیوی کوتاه‌تر یا کیفیت پایین‌تر بده."],
+];
+
+async function jobLogTail(env, jobId) {
+  const r = await fetch(`${GH_API}/repos/${env.GITHUB_REPO}/actions/jobs/${jobId}/logs`, {
+    headers: {
+      authorization: `Bearer ${env.GITHUB_TOKEN}`,
+      accept: "application/vnd.github+json",
+      "user-agent": "rask-dub-telegram-bot",
+    },
+    redirect: "follow",
+  });
+  if (!r.ok) return "";
+  const body = await r.text();
+  return body.slice(-40000);
+}
+
+async function diagnoseFailure(env, jobs) {
+  const list = (jobs?.jobs || []).filter(
+    (j) => j.conclusion && !["success", "skipped", "neutral"].includes(j.conclusion),
+  );
+  // the download step is where 90% of failures happen, so check it first
+  const target =
+    list.find((j) => /download|prepare/i.test(j.name)) ||
+    list.find((j) => /review|merge/i.test(j.name)) ||
+    list[0];
+  if (!target) return "";
+  let log = "";
+  try {
+    log = await jobLogTail(env, target.id);
+  } catch (e) {
+    console.error("log fetch failed", e.message);
+    return "";
+  }
+  for (const [re, hint] of FAIL_HINTS) if (re.test(log)) return hint;
+  return "";
 }
 
 function failedJobs(jobs) {
