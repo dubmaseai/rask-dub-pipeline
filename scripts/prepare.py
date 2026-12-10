@@ -55,14 +55,25 @@ def download(url: str, dest: str, quality: str) -> None:
         fmt = "bv*+ba/b"
         if height:
             fmt = f"bv*[height<={height}]+ba/b[height<={height}]/b"
+        extra = []
+        cookies = os.environ.get("YT_COOKIES_FILE")
+        if cookies and os.path.exists(cookies):
+            extra += ["--cookies", cookies]
+            print("[prepare] using YT_COOKIES_FILE", flush=True)
         rc = run(["yt-dlp", "-f", fmt, "--merge-output-format", "mp4",
-                  "--no-playlist", "--no-progress", "-o", dest, url], check=False)
+                  "--no-playlist", "--no-progress", "-o", dest] + extra + [url],
+                 check=False)
         if rc == 0 and os.path.exists(dest) and os.path.getsize(dest) > 0:
             return
         print("[prepare] yt-dlp failed, falling back to a direct request", flush=True)
 
     if not direct:
-        raise SystemExit("yt-dlp is required for non-direct links")
+        raise SystemExit(
+            "could not download this link. YouTube often blocks datacenter IPs "
+            "with 'Sign in to confirm you\'re not a bot'. Fix: add a secret named "
+            "YT_COOKIES_B64 (base64 of a cookies.txt exported from a logged-in "
+            "browser), or upload the file yourself and pass a direct .mp4 URL."
+        )
 
     import requests
     headers = {

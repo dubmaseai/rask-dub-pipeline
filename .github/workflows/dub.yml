@@ -84,6 +84,7 @@ env:
   PYTHONUNBUFFERED: "1"
   RASK_ACCOUNTS: ${{ secrets.RASK_ACCOUNTS }}
   RASK_PASSWORD: ${{ secrets.RASK_PASSWORD }}
+  YT_COOKIES_B64: ${{ secrets.YT_COOKIES_B64 }}
 
 jobs:
   prepare:
@@ -112,6 +113,12 @@ jobs:
           python -m pip install --quiet --upgrade pip
           pip install --quiet -r requirements.txt
           pip install --quiet yt-dlp
+          # optional: YouTube cookies, so yt-dlp is not rejected as a bot
+          if [ -n "${YT_COOKIES_B64:-}" ]; then
+            printf '%s' "$YT_COOKIES_B64" | base64 -d > "$RUNNER_TEMP/yt_cookies.txt"
+            echo "YT_COOKIES_FILE=$RUNNER_TEMP/yt_cookies.txt" >> "$GITHUB_ENV"
+            echo "yt-dlp: cookies loaded"
+          fi
 
       - name: Download, chunk and group
         id: prep
