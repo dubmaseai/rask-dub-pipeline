@@ -95,8 +95,16 @@ def main():
                 time.sleep(5)
 
     out_json = os.path.join(work, "dubbed", f"group_{args.group}.json")
+    # Only a refresh token is stored (no password): the review stage may run
+    # hours later and needs to re-sign its Rask calls.
+    account_ref = {
+        "email": acc.get("email"),
+        "space_id": acc.get("space_id"),
+        "refresh_token": acc.get("refresh_token"),
+        "id_token": acc.get("id_token"),
+    }
     with open(out_json, "w") as f:
-        json.dump({"group": args.group, "account": acc.get("email"), "results": results}, f, indent=2)
+        json.dump({"group": args.group, "account": account_ref, "results": results}, f, indent=2)
     print(f"[group {args.group}] finished {len(results)} chunk(s)", flush=True)
 
 

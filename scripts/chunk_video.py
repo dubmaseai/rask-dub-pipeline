@@ -83,14 +83,24 @@ def lowest_energy_point(x, sr, a, b):
 
 
 def choose_cuts(duration, silences, x, sr, max_len=57.5, min_len=12.0):
+    """
+    Cut as late as possible while staying under `max_len`, but prefer a *long*
+    pause (a real sentence boundary) over a short breath mid-sentence.
+    """
     cuts = []
     cursor = 0.0
-    centres = [((s + e) / 2.0) for s, e in silences]
+    # (centre, length) of every detected pause
+    pauses = [((s + e) / 2.0, e - s) for s, e in silences]
     while duration - cursor > max_len:
         limit = cursor + max_len
-        cand = [c for c in centres if cursor + min_len < c <= limit]
+        cand = [(c, d) for c, d in pauses if cursor + min_len < c <= limit]
         if cand:
-            cut = max(cand)
+            near_end = [(c, d) for c, d in cand if c >= limit - 6.0]
+            if near_end:
+                # longest pause in the last few seconds = sentence boundary
+                cut = max(near_end, key=lambda p: (p[1], p[0]))[0]
+            else:
+                cut = max(cand, key=lambda p: p[0])[0]
         else:
             a = max(cursor + min_len, limit - 4.0)
             cut = lowest_energy_point(x, sr, a, limit)
@@ -105,7 +115,7 @@ def choose_cuts(duration, silences, x, sr, max_len=57.5, min_len=12.0):
         target = (prev + duration) / 2.0
         lo = max(prev + min_len, duration - max_len)
         hi = min(prev + max_len, duration - min_len)
-        cand = [c for c in centres if lo <= c <= hi]
+        cand = [c for c, d in pauses if lo <= c <= hi]
         if cand:
             cuts[-2] = round(min(cand, key=lambda c: abs(c - target)), 3)
     return cuts

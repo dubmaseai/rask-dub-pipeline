@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>استودیوی بازبینی دوبله</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@300;400;500;700;900&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/ui/style.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="logo">◉</div>
+    <div>
+      <h1>استودیوی بازبینی دوبله</h1>
+      <p id="subtitle">—</p>
+    </div>
+  </div>
+
+  <div class="progress-wrap">
+    <div class="progress-text"><bdi dir="ltr"><span id="approved-count">0</span> / <span id="total-count">0</span></bdi> تأیید شده</div>
+    <div class="progress-bar"><div id="progress-fill"></div></div>
+  </div>
+
+  <div class="top-actions">
+    <select id="quality" title="کیفیت خروجی">
+      <option value="source">کیفیت اصلی</option>
+      <option value="2160p">2160p</option>
+      <option value="1440p">1440p</option>
+      <option value="1080p" selected>1080p</option>
+      <option value="720p">720p</option>
+      <option value="480p">480p</option>
+      <option value="360p">360p</option>
+    </select>
+    <button id="merge-btn" class="primary" disabled>
+      <span class="ico">⧉</span> مرج و تولید نهایی
+    </button>
+  </div>
+</header>
+
+<main>
+  <aside class="sidebar">
+    <div class="side-head">
+      <h2>اکانت‌ها و چانک‌ها</h2>
+      <button id="approve-chunk-all" class="ghost small" title="تأیید همه‌ی سگمنت‌های این چانک">تأیید چانک</button>
+    </div>
+    <div id="chunk-list" class="chunk-list"></div>
+    <div class="side-foot">
+      <div class="hint">⌨️ <b>Space</b> پخش/توقف · <b>Ctrl+Enter</b> بازتولید</div>
+      <div class="hint">۰ = پخش، ۱ = بازتولید، ۲ = تأیید</div>
+    </div>
+  </aside>
+
+  <section class="content">
+    <div id="chunk-header" class="chunk-header"></div>
+    <div id="segments" class="segments"></div>
+  </section>
+</main>
+
+<div id="dock" class="dock">
+  <button id="dock-play" class="round">▶</button>
+  <div class="dock-info">
+    <div class="dock-title" id="dock-title">چیزی انتخاب نشده</div>
+    <canvas id="dock-wave" height="48"></canvas>
+  </div>
+  <div class="dock-time"><span id="dock-time">0:00</span> / <span id="dock-dur">0:00</span></div>
+  <div class="dock-speed">
+    <button data-speed="0.75">0.75×</button>
+    <button data-speed="1" class="on">1×</button>
+    <button data-speed="1.25">1.25×</button>
+  </div>
+</div>
+
+<div id="modal" class="modal hidden">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h3 id="modal-title">در حال تولید خروجی نهایی…</h3>
+      <button id="modal-close" class="ghost small hidden">بستن</button>
+    </div>
+    <div id="modal-body">
+      <div class="spinner big"></div>
+      <pre id="merge-log" class="merge-log"></pre>
+    </div>
+    <div id="modal-actions" class="modal-actions hidden"></div>
+  </div>
+</div>
+
+<div id="toasts" class="toasts"></div>
+
+<script src="/ui/app.js"></script>
+</body>
+</html>

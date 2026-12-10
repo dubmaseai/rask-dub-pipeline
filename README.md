@@ -50,7 +50,14 @@ workflow_dispatch (لینک + زبان + کیفیت)
                │ artifacts: dubbed-*
                ▼
 ┌─────────────────────────────┐
-│ Main runner — merge         │  concat + loudnorm + کیفیت
+│ Main runner — review        │  استودیوی وب روی همان رانر
+│                             │  گوش دادن / ویرایش متن / TTS مجدد / تأیید
+│                             │  → لینک عمومی (cloudflared)
+└──────────────┬──────────────┘
+               │ دکمه‌ی «مرج و تولید نهایی»
+               ▼
+┌─────────────────────────────┐
+│ Main runner — render        │  پس‌زمینه‌ی Demucs + سگمنت‌های تأییدشده
 │                             │  → GitHub Release
 └─────────────────────────────┘
 ```
@@ -75,6 +82,10 @@ workflow_dispatch (لینک + زبان + کیفیت)
 | `auto_signup` | ساخت خودکار اکانت با emailnator | `true` |
 | `tag` | تگ ریلیز (خالی = `dub-<run_id>`) | — |
 | `stop_after_prepare` | فقط تست برش، بدون مصرف اکانت | `false` |
+| `review` | باز کردن استودیوی بازبینی قبل از خروجی نهایی | `true` |
+| `review_timeout` | مهلت بازبینی به دقیقه (بعد از آن جاب ادامه می‌دهد) | `180` |
+| `max_chunk_seconds` | سقف سخت طول هر تکه (پلن رایگان = ۶۰) | `57.5` |
+| `background` | منبع پس‌زمینه: `demucs` / `source` / `none` | `demucs` |
 
 خروجی نهایی در تب **Releases** با نام `dubbed_<lang>_<quality>.mp4` است.
 
@@ -85,6 +96,46 @@ workflow_dispatch (لینک + زبان + کیفیت)
 1. به تب **Actions** برو → workflow **Rask chunked dubbing** → **Run workflow**.
 2. لینک ویدیو را بده، زبان و کیفیت را انتخاب کن.
 3. صبر کن؛ در پایان فایل از **Releases** قابل دانلود است.
+
+---
+
+## 🎧 استودیوی بازبینی (Review Studio)
+
+قبل از تولید فایل نهایی، یک صفحه‌ی وب باز می‌شود که همه‌چیز را می‌بینی و می‌شنوی:
+
+- لینک عمومی در **Summary** همان اجرا و در لاگ با `::notice` چاپ می‌شود
+  (`https://…trycloudflare.com/?k=…`). صفحه با یک کلید کوتاه محافظت می‌شود.
+- سمت چپ: **همه‌ی اکانت‌ها و همه‌ی تکه‌ها** با ایمیل اکانت، بازه‌ی زمانی و درصد تأیید.
+- برای هر سگمنت: متن انگلیسی اصلی، **متن فارسی قابل ویرایش**، موج صوتی، و سه دکمه:
+  - **▶ پخش** — همان صدای دوبله‌ی آن سگمنت
+  - **⟳ بازتولید** — متن را ذخیره می‌کند و *فقط همان سگمنت* را با TTS خود Rask دوباره می‌سازد
+  - **✓ تأیید** — قفل می‌شود؛ تا وقتی تأیید نشده، دکمه‌ی مرج فعال نیست
+- **پیش‌نمایش چانک** = پس‌زمینه‌ی واقعی + همه‌ی سگمنت‌های همان تکه، برای شنیدن درستِ سینک.
+- کلیدهای میان‌بر: `Space` پخش/توقف، `1` بازتولید، `2` تأیید، `Ctrl+Enter` بازتولید.
+- در پایان **مرج و تولید نهایی** → رندر روی همان رانر → آپلود در Release (و دانلود مستقیم از صفحه).
+
+### چرا ترتیب تکه‌ها دیگر مهم نیست؟
+هر سگمنت با **زمان مطلق** (`chunk.start + segment.start`) ذخیره می‌شود. رندر نهایی:
+
+```
+صدای فیلم = بستر بدون گفتارِ ویدیوی اصلی (Demucs)
+          + هر سگمنت تأییدشده، دقیقاً روی زمان مطلق خودش
+```
+
+یعنی تکه‌ها فقط «واحد حمل‌ونقل» هستند: می‌توان به هر ترتیبی، موازی، یا دوباره دوبله کرد.
+پس‌زمینه هم یک‌بار از کل فیلم جدا می‌شود، بنابراین **در محل چسبیدن تکه‌ها پرش صدا ندارد**.
+اگر Demucs نصب نباشد، به `source` (صدای اصلی با ولوم کم) و در نهایت `none` برمی‌گردد.
+
+### اجرای محلی
+
+```bash
+pip install -r requirements.txt
+python scripts/review_build.py --workdir work --background demucs
+python scripts/review_server.py --workdir work --port 8000 --tunnel
+```
+
+`--tunnel` یک لینک عمومی cloudflared می‌سازد؛ بدون آن، صفحه فقط روی `127.0.0.1` است.
+خروجی از `work/review/final.mp4` هم قابل دانلود است.
 
 ---
 
@@ -157,7 +208,7 @@ workflow_dispatch (لینک + زبان + کیفیت)
 - لینک‌های presigned خروجی **۱ ساعت** اعتبار دارند؛ اسکریپت بلافاصله دانلود می‌کند.
 - تحویل ایمیل emailnator نامطمئن است؛ اسکریپت چند بار با آدرس جدید تلاش می‌کند.
 - ساخت اکانت از IP رانر گیت‌هاب ممکن است محدود شود؛ در این صورت از `RASK_ACCOUNTS` استفاده کن.
-- **پس‌زمینه**: Rask گفتار را از پس‌زمینه جدا می‌کند و دوبله را با همان پس‌زمینه میکس می‌کند؛ پس هر تکه پس‌زمینه‌ی خودش را دارد و merge آن را حفظ می‌کند.
+- **پس‌زمینه**: در حالت review، صدا از صفر بازسازی می‌شود؛ بستر موسیقی/افکت یک‌بار با Demucs از صدای ویدیوی اصلی جدا می‌شود و روی کل فیلم پیوسته می‌ماند. (مسیر قدیمی merge ساده هنوز هست و از پس‌زمینه‌ی هر تکه استفاده می‌کند.)
 - فقط محتوایی را دوبله کن که حق استفاده از آن را داری و به شرایط استفاده‌ی Rask احترام بگذار.
 
 ---
@@ -185,12 +236,17 @@ python scripts/merge.py --workdir work --quality 1080p --out final.mp4
 ## ساختار ریپو
 
 ```
-.github/workflows/dub.yml   orchestration (prepare → dub → merge → release)
+.github/workflows/dub.yml   orchestration (prepare → dub → review → render → release)
 scripts/common.py           Cognito / emailnator / Rask API helpers
 scripts/prepare.py          download + silence-aware chunking + bin-pack
 scripts/chunk_video.py      chunking algorithm (tested)
 scripts/dub_group.py        per-account runner
-scripts/merge.py            concat + quality + loudness
+scripts/merge.py            concat + quality + loudness (legacy path)
+scripts/review_build.py     transcripts + per-segment audio → review state
+scripts/rask_voice.py       transcript read/patch, preview_voiceover, segment audio
+scripts/render.py           Demucs background + absolute-timeline mix + mux
+scripts/review_server.py    FastAPI review API + tunnel
+ui/                         dependency-free RTL review page
 docs/API.md                 discovered API reference
 ```
 

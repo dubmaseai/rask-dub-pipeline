@@ -49,6 +49,27 @@ on:
         required: false
         default: false
         type: boolean
+      review:
+        description: "Open the review studio before the final merge | بازبینی قبل از خروجی"
+        required: false
+        default: true
+        type: boolean
+      review_timeout:
+        description: "Minutes to wait for review before giving up | مهلت بازبینی (دقیقه)"
+        required: false
+        default: 180
+        type: number
+      max_chunk_seconds:
+        description: "Hard chunk ceiling in seconds (free tier max is 60) | سقف طول هر تکه"
+        required: false
+        default: 57.5
+        type: number
+      background:
+        description: "Background source | منبع پس‌زمینه"
+        required: false
+        default: demucs
+        type: choice
+        options: [demucs, source, none]
 
 permissions:
   contents: write
@@ -95,7 +116,8 @@ jobs:
             --workdir work \
             --quality "${{ inputs.quality }}" \
             --src-lang "${{ inputs.source_lang }}" \
-            --dst-lang "${{ inputs.target_lang }}"
+            --dst-lang "${{ inputs.target_lang }}" \
+            --max-len "${{ inputs.max_chunk_seconds }}"
 
       - name: Show plan
         run: |
@@ -153,9 +175,132 @@ jobs:
           path: work/dubbed
           retention-days: 1
 
-  merge:
-    name: "Main runner: merge + release"
+  review:
+    name: "Review studio: listen, edit, re-voice, merge"
     needs: [prepare, dub]
+    if: ${{ inputs.review && !inputs.stop_after_prepare }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install ffmpeg + python deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          python -m pip install --quiet --upgrade pip
+          pip install --quiet -r requirements.txt
+
+      - name: Install Demucs (background separation)
+        continue-on-error: true
+        timeout-minutes: 25
+        run: pip install --quiet demucs
+
+      - name: Install cloudflared
+        run: |
+          curl -sL -o /tmp/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x /tmp/cloudflared
+          sudo mv /tmp/cloudflared /usr/local/bin/cloudflared
+          cloudflared --version
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: source
+          path: work
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dubbed-*
+          path: work/dubbed
+          merge-multiple: true
+
+      - name: Build review state (segment audio + transcripts)
+        run: |
+          python scripts/review_build.py \
+            --workdir work \
+            --background "${{ inputs.background }}"
+
+      - name: Open the studio and wait for the final merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.tag != '' && inputs.tag || format('review-{0}', github.run_id) }}
+          REVIEW_TIMEOUT: ${{ inputs.review_timeout }}
+        run: |
+          set -u
+          KEY=$(python -c "import secrets; print(secrets.token_hex(6))")
+          echo "REVIEW_KEY=$KEY" >> "$GITHUB_ENV"
+          python scripts/review_server.py --workdir work --port 8000 --tunnel --key "$KEY" \
+            --quality "${{ inputs.quality }}" > review.log 2>&1 &
+          SRV=$!
+
+          URL=""
+          for i in $(seq 1 90); do
+            URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com[^ ]*' review.log | head -1 || true)
+            [ -n "$URL" ] && break
+            if ! kill -0 $SRV 2>/dev/null; then break; fi
+            sleep 2
+          done
+
+          if [ -z "$URL" ]; then
+            echo "::error::could not open the tunnel"; tail -40 review.log; exit 1
+          fi
+
+          echo "### 🎧 استودیوی بازبینی آماده است" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "**$URL**" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "هر سگمنت را گوش کن، متن را در صورت نیاز اصلاح کن، «بازتولید» بزن و تأیید کن؛ در پایان دکمه‌ی «مرج و تولید نهایی»." >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=Review studio::$URL"
+          echo "REVIEW_URL=$URL" >> "$GITHUB_ENV"
+
+          DEADLINE=$(( $(date +%s) + ${REVIEW_TIMEOUT:-180} * 60 ))
+          while [ ! -s work/review/final.mp4 ]; do
+            if [ "$(date +%s)" -gt "$DEADLINE" ]; then
+              echo "::warning::review timed out after ${REVIEW_TIMEOUT} minutes"
+              break
+            fi
+            if ! kill -0 $SRV 2>/dev/null; then
+              echo "::error::review server stopped"; tail -60 review.log; exit 1
+            fi
+            sleep 15
+          done
+
+          kill $SRV 2>/dev/null || true
+          echo "--- review log (tail) ---"
+          tail -30 review.log || true
+          if [ -s work/review/final.mp4 ]; then
+            ls -lh work/review/final.mp4
+            python - <<'PY'
+          import json, os
+          p = "work/review/state.json"
+          if os.path.exists(p):
+              s = json.load(open(p))
+              m = s.get("merge") or {}
+              print("merge:", m.get("status"), m.get("release_url") or "")
+              if m.get("release_url"):
+                  print(f"::notice title=Release::{m['release_url']}")
+          PY
+          else
+            echo "::warning::no final.mp4 was produced"
+          fi
+
+      - name: Keep the final file as an artifact
+        if: ${{ hashFiles('work/review/final.mp4') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: final
+          path: work/review/final.mp4
+          retention-days: 7
+
+  merge:
+    name: "Main runner: merge + release (no review)"
+    needs: [prepare, dub]
+    if: ${{ !inputs.review }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
