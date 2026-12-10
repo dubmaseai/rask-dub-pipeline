@@ -314,7 +314,7 @@ jobs:
           # the studio link as a commit status: it is visible in the UI and
           # machine-readable at /repos/{owner}/{repo}/commits/{sha}/statuses.
           gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
-            -f state=pending -f context="review-studio" \
+            -f state=pending -f context="review-studio-${{ github.run_id }}" \
             -f target_url="$URL" -f description="review studio is open" \
             >/dev/null 2>&1 || true
 
@@ -355,7 +355,7 @@ jobs:
             if grep -q '"status": "done"' "$MARKER"; then
               REL=$(python -c "import json;m=json.load(open('work/review/merge.json'));print((m.get('result') or {}).get('release_url') or '')")
               gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
-                -f state=success -f context="review-studio" \
+                -f state=success -f context="review-studio-${{ github.run_id }}" \
                 -f target_url="${REL:-$URL}" -f description="final video ready" \
                 >/dev/null 2>&1 || true
               echo "### ✅ خروجی نهایی آماده شد" >> "$GITHUB_STEP_SUMMARY"
@@ -367,7 +367,7 @@ jobs:
           else
             echo "::warning::no merge was requested"
             gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
-              -f state=error -f context="review-studio" \
+              -f state=error -f context="review-studio-${{ github.run_id }}" \
               -f target_url="$URL" -f description="no final merge" \
               >/dev/null 2>&1 || true
           fi

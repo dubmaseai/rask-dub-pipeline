@@ -1,0 +1,302 @@
+/**
+ * Offline smoke test for the Telegram worker (no Cloudflare, no network).
+ *
+ *   node test/smoke.mjs
+ *
+ * It stubs fetch for Telegram + GitHub, then walks a run through
+ * dispatch -> dubbing -> review link -> final release, plus the failure path.
+ */
+import worker from "../src/index.js";
+
+let failures = 0;
+function check(name, cond, extra = "") {
+  if (cond) console.log(`  ok  ${name}`);
+  else {
+    failures++;
+    console.log(`  FAIL ${name} ${extra}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Mocks
+// ---------------------------------------------------------------------------
+const tgCalls = [];
+const ghCalls = [];
+
+const runs = new Map();
+const jobs = new Map();
+const statuses = new Map();
+const releases = [];
+
+const json = (data, status = 200) =>
+  new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
+
+globalThis.fetch = async (url, init = {}) => {
+  const u = new URL(url);
+  const method = (init.method || "GET").toUpperCase();
+  const body = init.body ? JSON.parse(init.body) : null;
+
+  if (u.hostname === "api.telegram.org") {
+    const api = u.pathname.split("/").pop();
+    tgCalls.push({ api, body });
+    if (api === "sendMessage") return json({ ok: true, result: { message_id: 100 + tgCalls.length } });
+    return json({ ok: true, result: true });
+  }
+
+  if (u.hostname !== "api.github.com") throw new Error(`unexpected fetch ${url}`);
+  ghCalls.push({ method, path: u.pathname, body });
+
+  let m;
+  if (method === "POST" && u.pathname.endsWith("/dispatches")) return new Response(null, { status: 204 });
+  if ((m = u.pathname.match(/\/workflows\/[\w.-]+\/runs$/))) {
+    return json({ workflow_runs: [...runs.values()] });
+  }
+  if ((m = u.pathname.match(/\/actions\/runs\/(\d+)$/))) return json(runs.get(Number(m[1])));
+  if ((m = u.pathname.match(/\/actions\/runs\/(\d+)\/jobs$/))) return json({ jobs: jobs.get(Number(m[1])) || [] });
+  if ((m = u.pathname.match(/\/commits\/([^/]+)\/statuses$/))) return json(statuses.get(m[1]) || []);
+  if (u.pathname.endsWith("/releases")) return json(releases);
+  return json({ message: "not mocked" }, 404);
+};
+
+// KV stub
+const kv = new Map();
+const STATE = {
+  async get(key, type) {
+    const v = kv.get(key);
+    if (v == null) return null;
+    return type === "json" ? JSON.parse(v) : v;
+  },
+  async put(key, value) {
+    kv.set(key, value);
+  },
+  async delete(key) {
+    kv.delete(key);
+  },
+  async list({ prefix = "" } = {}) {
+    const keys = [...kv.keys()].filter((k) => k.startsWith(prefix)).map((name) => ({ name }));
+    return { keys, list_complete: true, cursor: undefined };
+  },
+};
+
+const env = {
+  TELEGRAM_BOT_TOKEN: "test",
+  GITHUB_TOKEN: "test",
+  WEBHOOK_SECRET: "sekrit",
+  ALLOWED_CHAT_IDS: "42",
+  GITHUB_REPO: "o/r",
+  WORKFLOW: "dub.yml",
+  GITHUB_REF: "main",
+  STATE,
+};
+
+let pending = [];
+const ctx = {
+  waitUntil(p) {
+    pending.push(p);
+  },
+};
+
+async function settle() {
+  const jobs = pending;
+  pending = [];
+  await Promise.all(jobs);
+}
+
+async function sendUpdate(update) {
+  const res = await worker.fetch(
+    new Request("https://bot.example/telegram", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-telegram-bot-api-secret-token": "sekrit" },
+      body: JSON.stringify(update),
+    }),
+    env,
+    ctx,
+  );
+  if (res.status !== 200) throw new Error(`webhook returned ${res.status}`);
+  await settle();
+}
+
+async function tick() {
+  await worker.scheduled({}, env, ctx);
+  await settle();
+}
+
+const message = (text) => ({ message: { chat: { id: 42 }, text, message_id: 1 } });
+const lastTg = (api) => [...tgCalls].reverse().find((c) => c.api === api);
+
+function makeRun(id, over = {}) {
+  const now = new Date().toISOString();
+  const r = {
+    id,
+    status: "queued",
+    conclusion: null,
+    head_sha: `sha${id}`,
+    run_started_at: now,
+    created_at: now,
+    html_url: `https://github.com/o/r/actions/runs/${id}`,
+    ...over,
+  };
+  runs.set(id, r);
+  return r;
+}
+
+// ---------------------------------------------------------------------------
+// 1. webhook auth
+// ---------------------------------------------------------------------------
+{
+  const res = await worker.fetch(
+    new Request("https://bot.example/telegram", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    }),
+    env,
+    ctx,
+  );
+  check("rejects a webhook without the secret header", res.status === 403);
+}
+
+// ---------------------------------------------------------------------------
+// 2. a link dispatches a run with fast settings
+// ---------------------------------------------------------------------------
+{
+  makeRun(123);
+  await sendUpdate(message("https://example.com/video.mp4"));
+
+  const dispatch = ghCalls.find((c) => c.method === "POST" && c.path.endsWith("/dispatches"));
+  check("dispatched the workflow", !!dispatch);
+  check("video_url forwarded", dispatch?.body.inputs.video_url === "https://example.com/video.mp4");
+  check("fast mode = one chunk per account", dispatch?.body.inputs.chunks_per_account === "1");
+  check("fast mode = 8 runners", dispatch?.body.inputs.max_parallel === "8");
+  check("built-in prompt left empty (default comes from the repo)", dispatch?.body.inputs.prompt === "");
+  check("review is on", dispatch?.body.inputs.review === "true");
+  check("run record stored", !!kv.get("run:123"));
+
+  const msg = lastTg("sendMessage")?.body.text || "";
+  check("user got the dispatch message", msg.includes("ران دوبله ثبت شد"), msg.slice(0, 80));
+}
+
+// ---------------------------------------------------------------------------
+// 3. /prompt overrides the instruction for the next run
+// ---------------------------------------------------------------------------
+{
+  kv.delete("run:123");
+  runs.delete(123);
+  makeRun(124);
+  await sendUpdate(message("/prompt لحن صمیمی و خودی"));
+  await sendUpdate(message("https://example.com/second.mp4"));
+  const dispatch = [...ghCalls].reverse().find((c) => c.method === "POST" && c.path.endsWith("/dispatches"));
+  check("custom prompt forwarded", dispatch?.body.inputs.prompt === "لحن صمیمی و خودی");
+  kv.clear();
+  runs.clear();
+}
+
+// ---------------------------------------------------------------------------
+// 4. polling while dubbing, then the review link
+// ---------------------------------------------------------------------------
+{
+  const r = makeRun(200);
+  await sendUpdate(message("https://example.com/video.mp4"));
+
+  r.status = "in_progress";
+  jobs.set(200, [
+    { name: "Main runner: download + silence-aware chunking", status: "completed", conclusion: "success" },
+    { name: "Account runner 0", status: "completed", conclusion: "success" },
+    { name: "Account runner 1", status: "in_progress", conclusion: null },
+  ]);
+  await tick();
+  const edit = lastTg("editMessageText")?.body.text || "";
+  check("progress shows finished accounts", edit.includes("1/2"), edit.slice(0, 120));
+
+  statuses.set("sha200", [
+    {
+      context: "review-studio-200",
+      state: "pending",
+      target_url: "https://demo.trycloudflare.com/?k=abc",
+      created_at: new Date().toISOString(),
+    },
+  ]);
+  await tick();
+  const review = lastTg("sendMessage")?.body;
+  check("review link sent", review?.text.includes("استودیوی بازبینی"), review?.text?.slice(0, 60));
+  check(
+    "review button points at the tunnel",
+    review?.reply_markup?.inline_keyboard?.[0]?.[0]?.url === "https://demo.trycloudflare.com/?k=abc",
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 5. run finishes -> release + download link
+// ---------------------------------------------------------------------------
+{
+  const r = runs.get(200);
+  r.status = "completed";
+  r.conclusion = "success";
+  jobs.set(200, [
+    { name: "Main runner: download + silence-aware chunking", status: "completed", conclusion: "success" },
+    { name: "Account runner 0", status: "completed", conclusion: "success" },
+    { name: "Account runner 1", status: "completed", conclusion: "success" },
+    { name: "Review studio: listen, edit, re-voice, merge", status: "completed", conclusion: "success" },
+  ]);
+  statuses.set("sha200", [
+    {
+      context: "review-studio-200",
+      state: "success",
+      target_url: "https://github.com/o/r/releases/tag/review-200",
+      created_at: new Date().toISOString(),
+    },
+  ]);
+  releases.push({
+    tag_name: "review-200",
+    html_url: "https://github.com/o/r/releases/tag/review-200",
+    assets: [
+      {
+        name: "dubbed_fa-ir_720p.mp4",
+        size: 70 * 1024 * 1024,
+        browser_download_url: "https://github.com/o/r/releases/download/review-200/dubbed_fa-ir_720p.mp4",
+      },
+    ],
+  });
+
+  await tick();
+  const final = lastTg("sendMessage")?.body;
+  check("final message sent", final?.text.includes("دوبله آماده شد"), final?.text?.slice(0, 60));
+  const urls = (final?.reply_markup?.inline_keyboard || []).flat().map((b) => b.url);
+  check("direct download button", urls.some((u) => u.includes("/releases/download/review-200/")));
+  check("release button", urls.some((u) => u.endsWith("/releases/tag/review-200")));
+  check("run record cleaned up", !kv.get("run:200"));
+}
+
+// ---------------------------------------------------------------------------
+// 6. failure path
+// ---------------------------------------------------------------------------
+{
+  kv.clear();
+  const r = makeRun(456, { status: "completed", conclusion: "failure" });
+  jobs.set(456, [
+    { name: "Main runner: download + silence-aware chunking", status: "completed", conclusion: "failure" },
+  ]);
+  kv.set(
+    "run:456",
+    JSON.stringify({
+      chat_id: 42,
+      run_id: 456,
+      head_sha: r.head_sha,
+      url: "https://example.com/fail.mp4",
+      quality: "720p",
+      target_lang: "fa-ir",
+      msg_id: 7,
+      last_text: "",
+    }),
+  );
+  kv.set("chat:42", JSON.stringify({ run_id: 456, url: "https://example.com/fail.mp4" }));
+
+  await tick();
+  const msg = lastTg("sendMessage")?.body;
+  check("failure reported", msg?.text.includes("ناموفق"), msg?.text?.slice(0, 60));
+  check("failed job named", msg?.text.includes("Main runner"), msg?.text);
+  check("failed run cleaned up", !kv.get("run:456"));
+}
+
+console.log(failures ? `\n${failures} check(s) failed` : "\nsmoke OK");
+process.exit(failures ? 1 : 0);

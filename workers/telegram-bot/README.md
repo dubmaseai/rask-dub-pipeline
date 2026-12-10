@@ -1,0 +1,118 @@
+# ربات تلگرام دوبله (Cloudflare Workers)
+
+یک ربات تلگرام که لینک ویدیو می‌گیرد، ورک‌فلوی `dub.yml` را روی GitHub Actions
+اجرا می‌کند و در ادامه خودش:
+
+1. وضعیت را هر دقیقه چک می‌کند و پیام «در حال دوبله» را به‌روز می‌کند،
+2. وقتی استودیوی بازبینی باز شد، **لینک استودیو** را می‌فرستد،
+3. بعد از مرج و آپلود Release، **لینک مستقیم دانلود** را می‌فرستد.
+
+رانر به ربات وصل نمی‌شود؛ همه‌چیز از GitHub API خوانده می‌شود
+(commit status با نام `review-studio-<run_id>` و Release با تگ
+`review-<run_id>` یا `dub-<run_id>`). بنابراین نه تونل عمومی لازم است نه
+secret اضافه.
+
+```
+Telegram ──webhook──► Worker (Cloudflare)
+                        ├─ POST workflow_dispatch
+                        ├─ KV: chat → run + settings
+                        └─ cron هر ۱ دقیقه → GitHub API
+                              ├─ در حال دوبله → ویرایش پیام
+                              ├─ استودیو باز → لینک + دکمه
+                              └─ Release → لینک دانلود
+```
+
+## پیش‌نیازها
+
+- اکانت Cloudflare (پلن رایگان کافی است)
+- ربات تلگرام از [@BotFather](https://t.me/BotFather) و توکن آن
+- توکن GitHub (classic) با اسکوپ `repo` و `workflow`
+- توکن Cloudflare با دسترسی **Workers Scripts:Edit** و **Workers KV Storage:Edit**
+  (به‌همراه Account ID)
+
+## نصب سریع
+
+```bash
+cd workers/telegram-bot
+
+TELEGRAM_BOT_TOKEN="123:abc" \
+GITHUB_TOKEN="ghp_..." \
+CLOUDFLARE_API_TOKEN="..." \
+CLOUDFLARE_ACCOUNT_ID="..." \
+ALLOWED_CHAT_IDS="123456789" \
+./deploy.sh
+```
+
+اسکریپت این کارها را می‌کند:
+
+- KV namespace به نام `STATE` می‌سازد و id را در `wrangler.toml` می‌گذارد
+- secretها را ست می‌کند (`TELEGRAM_BOT_TOKEN`, `GITHUB_TOKEN`,
+  `WEBHOOK_SECRET` تصادفی, `ALLOWED_CHAT_IDS`)
+- worker را deploy می‌کند
+- webhook تلگرام را با `secret_token` ست می‌کند
+- لیست دستورها را در تلگرام ثبت می‌کند
+
+## نصب دستی
+
+```bash
+npm install
+npx wrangler login
+npx wrangler kv namespace create STATE     # id را در wrangler.toml بگذار
+npx wrangler secret put TELEGRAM_BOT_TOKEN
+npx wrangler secret put GITHUB_TOKEN
+npx wrangler secret put WEBHOOK_SECRET
+npx wrangler secret put ALLOWED_CHAT_IDS   # مثلاً 123456789
+npx wrangler deploy
+
+curl -F "url=https://<worker>.workers.dev/telegram" \
+     -F "secret_token=<WEBHOOK_SECRET>" \
+     -F "drop_pending_updates=true" \
+     "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook"
+```
+
+> `ALLOWED_CHAT_IDS` اگر خالی بماند ربات برای همه باز است. برای اولین اجرا
+> یک پیام به ربات بفرست؛ اگر رد شد، شناسه‌ی چت را از همان پیام بردار و اضافه کن.
+
+## استفاده
+
+- لینک ویدیو را بفرست (YouTube / Vimeo / لینک مستقیم `.mp4`)
+- `/settings` یا دکمه‌ها: کیفیت (`720p` / `1080p` / `source`)، زبان مقصد،
+  حالت سریع، پرامپت
+- `/prompt متن دلخواه` — پرامپت سفارشی برای ران بعدی
+- `/prompt default` — برگشت به پرامپت پیش‌فرض فارسی مخزن
+- `/prompt off` — ارسال نکردن هیچ پرامپتی
+- `/status`، `/cancel`، `/help`
+
+**حالت سریع** (پیش‌فرض روشن): `chunks_per_account=1` و `max_parallel=8`،
+یعنی هر تکه یک اکانت و همه هم‌زمان؛ زمان کل ≈ یک تکه به‌جای جمع تکه‌ها.
+
+## محدودیت‌ها
+
+| موضوع | مقدار |
+|---|---|
+| ارسال فایل توسط ربات | ۵۰MB (ویدیوی ۷۲۰p بلند معمولاً بیشتر است → لینک می‌فرستیم) |
+| دریافت فایل از کاربر | ۲۰MB (پس ورودی ربات فقط لینک است) |
+| یوتیوب | رانر به کوکی معتبر نیاز دارد؛ لینک مستقیم `.mp4` همیشه کار می‌کند |
+| Cron | حداقل هر ۱ دقیقه (پلن رایگان) |
+| مهلت استودیو | `review_timeout=180` دقیقه؛ بعد از آن لینک بسته می‌شود |
+
+## تست
+
+```bash
+node test/smoke.mjs
+```
+
+بدون شبکه و بدون Cloudflare: dispatch، پیام‌های وضعیت، لینک استودیو،
+لینک دانلود و مسیر خطا را با mock گیت‌هاب/تلگرام چک می‌کند.
+
+## عیب‌یابی
+
+```bash
+npx wrangler tail          # لاگ زنده
+npx wrangler deployments   # تاریخچه
+```
+
+- «⛔️ این ربات خصوصی است» → شناسه‌ی چت را به `ALLOWED_CHAT_IDS` اضافه کن
+- webhook 403 → مقدار `WEBHOOK_SECRET` با `secret_token` تلگرام یکی نیست
+- dispatch 404/422 → نام ورک‌فلو یا مقدار یکی از ورودی‌ها (مثلاً `quality`)
+  با `dub.yml` نمی‌خواند

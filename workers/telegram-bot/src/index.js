@@ -1,0 +1,788 @@
+/**
+ * Telegram bot for the Rask dubbing pipeline, running on Cloudflare Workers.
+ *
+ * Flow
+ * ----
+ *   user sends a video link  ->  POST /repos/{repo}/actions/workflows/dub.yml/dispatches
+ *   cron (every minute)      ->  poll the run
+ *       review studio open   ->  send the tunnel URL (commit status review-studio-<run>)
+ *       run finished         ->  send the release + direct download link
+ *
+ * The runner does not need to reach the bot: everything is read back from the
+ * GitHub API, so no public callback endpoint or extra secret is required.
+ */
+
+const TG_API = "https://api.telegram.org";
+const GH_API = "https://api.github.com";
+
+const QUALITIES = ["720p", "1080p", "source"];
+const LANGS = [
+  ["fa-ir", "فارسی"],
+  ["en-us", "English"],
+  ["ar-ae", "العربية"],
+  ["tr-tr", "Türkçe"],
+  ["de-de", "Deutsch"],
+  ["fr-fr", "Français"],
+  ["es-es", "Español"],
+  ["ru-ru", "Русский"],
+  ["pt-br", "Português (BR)"],
+  ["pt-pt", "Português (PT)"],
+];
+
+const DEFAULT_CFG = {
+  quality: "720p",
+  target_lang: "fa-ir",
+  source_lang: "en",
+  fast: true,              // one chunk per account -> all chunks in parallel
+  prompt: "",              // empty = built-in Persian prompt from the repo
+  no_prompt: false,
+  background: "demucs",
+};
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+
+    if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/health")) {
+      return new Response("rask-dub bot is up\n", { headers: { "content-type": "text/plain; charset=utf-8" } });
+    }
+
+    if (request.method === "POST" && url.pathname === "/telegram") {
+      const secret = request.headers.get("x-telegram-bot-api-secret-token") || "";
+      if (!env.WEBHOOK_SECRET || secret !== env.WEBHOOK_SECRET) {
+        return new Response("forbidden", { status: 403 });
+      }
+      let update;
+      try {
+        update = await request.json();
+      } catch {
+        return new Response("bad request", { status: 400 });
+      }
+      ctx.waitUntil(onUpdate(update, env).catch((e) => console.error("update failed", e)));
+      return new Response("ok");
+    }
+
+    return new Response("not found", { status: 404 });
+  },
+
+  async scheduled(_event, env, ctx) {
+    ctx.waitUntil(pollAll(env).catch((e) => console.error("poll failed", e)));
+  },
+};
+
+// ---------------------------------------------------------------------------
+// Telegram helpers
+// ---------------------------------------------------------------------------
+async function tg(env, method, payload) {
+  const r = await fetch(`${TG_API}/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!j.ok) console.log("telegram:", method, r.status, JSON.stringify(j).slice(0, 400));
+  return j;
+}
+
+const esc = (s) =>
+  String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+function allowed(env, chatId) {
+  const list = String(env.ALLOWED_CHAT_IDS || "")
+    .split(/[,\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return list.length === 0 || list.includes(String(chatId));
+}
+
+// ---------------------------------------------------------------------------
+// GitHub helpers
+// ---------------------------------------------------------------------------
+async function gh(env, path, init = {}) {
+  const r = await fetch(`${GH_API}${path}`, {
+    ...init,
+    headers: {
+      accept: "application/vnd.github+json",
+      authorization: `Bearer ${env.GITHUB_TOKEN}`,
+      "user-agent": "rask-dub-telegram-bot",
+      "x-github-api-version": "2022-11-28",
+      ...(init.body ? { "content-type": "application/json" } : {}),
+      ...(init.headers || {}),
+    },
+  });
+  if (!r.ok) {
+    const body = await r.text().catch(() => "");
+    throw new Error(`GitHub ${init.method || "GET"} ${path} -> ${r.status} ${body.slice(0, 300)}`);
+  }
+  return r.status === 204 ? null : r.json();
+}
+
+// ---------------------------------------------------------------------------
+// Settings (KV, per chat)
+// ---------------------------------------------------------------------------
+async function getCfg(env, chatId) {
+  const v = await env.STATE.get(`cfg:${chatId}`, "json");
+  return { ...DEFAULT_CFG, ...(v || {}) };
+}
+
+async function setCfg(env, chatId, cfg) {
+  await env.STATE.put(`cfg:${chatId}`, JSON.stringify(cfg));
+}
+
+function langLabel(code) {
+  const hit = LANGS.find(([c]) => c === code);
+  return hit ? hit[1] : code;
+}
+
+// ---------------------------------------------------------------------------
+// Update handling
+// ---------------------------------------------------------------------------
+async function onUpdate(update, env) {
+  if (update.callback_query) return onCallback(update.callback_query, env);
+  const msg = update.message;
+  if (!msg || !msg.text) return;
+
+  const chatId = String(msg.chat.id);
+  if (!allowed(env, chatId)) {
+    await tg(env, "sendMessage", {
+      chat_id: chatId,
+      text: `⛔️ این ربات خصوصی است.\nشناسه‌ی چت تو: <code>${esc(chatId)}</code>\nاین را در <code>ALLOWED_CHAT_IDS</code> اضافه کن.`,
+      parse_mode: "HTML",
+    });
+    return;
+  }
+
+  const text = msg.text.trim();
+  if (text.startsWith("/")) return onCommand(env, chatId, text);
+
+  const url = (text.match(/https?:\/\/\S+/) || [])[0];
+  if (!url) {
+    await tg(env, "sendMessage", {
+      chat_id: chatId,
+      text: "یک لینک ویدیو بفرست (YouTube / Vimeo / لینک مستقیم <code>.mp4</code>).\nبرای تنظیمات: /settings",
+      parse_mode: "HTML",
+      disable_web_page_preview: true,
+    });
+    return;
+  }
+  await startRun(env, chatId, url);
+}
+
+async function onCommand(env, chatId, text) {
+  const [cmd, ...rest] = text.split(/\s+/);
+  const arg = rest.join(" ").trim();
+  const cfg = await getCfg(env, chatId);
+
+  switch (cmd) {
+    case "/start":
+    case "/settings":
+      return sendSettings(env, chatId, cfg);
+    case "/help":
+      return tg(env, "sendMessage", {
+        chat_id: chatId,
+        text: helpText(),
+        parse_mode: "HTML",
+        disable_web_page_preview: true,
+      });
+    case "/prompt": {
+      if (!arg) {
+        return tg(env, "sendMessage", {
+          chat_id: chatId,
+          text:
+            `📝 پرامپت فعلی: ${cfg.no_prompt ? "<i>خاموش</i>" : cfg.prompt ? `<code>${esc(cfg.prompt)}</code>` : "<i>پیش‌فرض فارسی</i>"}\n\n` +
+            "برای تغییر:\n<code>/prompt لحن صمیمی، اسمها را ترجمه نکن</code>\n" +
+            "برای برگشت به پیش‌فرض: <code>/prompt default</code>\n" +
+            "برای ارسال نکردن هیچ پرامپتی: <code>/prompt off</code>",
+          parse_mode: "HTML",
+        });
+      }
+      if (arg === "default") {
+        cfg.prompt = "";
+        cfg.no_prompt = false;
+      } else if (arg === "off" || arg === "none") {
+        cfg.prompt = "";
+        cfg.no_prompt = true;
+      } else {
+        cfg.prompt = arg.slice(0, 900);
+        cfg.no_prompt = false;
+      }
+      await setCfg(env, chatId, cfg);
+      return tg(env, "sendMessage", {
+        chat_id: chatId,
+        text: "✅ پرامپت ذخیره شد. روی ران بعدی اعمال می‌شود.",
+        reply_markup: menu(cfg),
+      });
+    }
+    case "/quality": {
+      if (!QUALITIES.includes(arg)) {
+        return tg(env, "sendMessage", {
+          chat_id: chatId,
+          text: `کیفیت را از این‌ها انتخاب کن: <code>${QUALITIES.join("</code>، <code>")}</code>`,
+          parse_mode: "HTML",
+        });
+      }
+      cfg.quality = arg;
+      await setCfg(env, chatId, cfg);
+      return sendSettings(env, chatId, cfg, `✅ کیفیت: ${arg}`);
+    }
+    case "/lang": {
+      if (!LANGS.some(([c]) => c === arg)) {
+        return tg(env, "sendMessage", {
+          chat_id: chatId,
+          text: `زبان مقصد را از این‌ها انتخاب کن: <code>${LANGS.map(([c]) => c).join("</code>، <code>")}</code>`,
+          parse_mode: "HTML",
+        });
+      }
+      cfg.target_lang = arg;
+      await setCfg(env, chatId, cfg);
+      return sendSettings(env, chatId, cfg, `✅ زبان مقصد: ${langLabel(arg)}`);
+    }
+    case "/fast": {
+      cfg.fast = arg !== "off" && arg !== "false" && arg !== "0";
+      await setCfg(env, chatId, cfg);
+      return sendSettings(env, chatId, cfg, cfg.fast ? "⚡️ حالت سریع روشن شد" : "🐢 حالت سریع خاموش شد");
+    }
+    case "/status":
+      return sendStatus(env, chatId);
+    case "/cancel":
+      return cancelRun(env, chatId);
+    default:
+      return tg(env, "sendMessage", {
+        chat_id: chatId,
+        text: "دستور ناشناخته. /help",
+      });
+  }
+}
+
+function helpText() {
+  return [
+    "<b>ربات دوبله‌ی Rask</b>",
+    "",
+    "کافی است یک لینک ویدیو بفرستی تا ران گیت‌هاب شروع شود.",
+    "بعد از دوبله، لینک استودیوی بازبینی و در پایان لینک دانلود را می‌فرستم.",
+    "",
+    "<b>دستورها</b>",
+    "/settings — تنظیمات (کیفیت، زبان، حالت سریع)",
+    "/prompt &lt;متن&gt; — پرامپت سفارشی (یا <code>default</code> / <code>off</code>)",
+    "/quality 720p|1080p|source",
+    "/lang fa-ir|en-us|...",
+    "/fast on|off — یک تکه در هر اکانت (سریع‌تر)",
+    "/status — وضعیت ران جاری",
+    "/cancel — لغو ران جاری",
+    "",
+    "⚠️ محدودیت‌ها: ویدیوهای یوتیوب روی رانر به کوکی معتبر نیاز دارند؛ لینک مستقیم <code>.mp4</code> همیشه کار می‌کند.",
+  ].join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// Settings UI
+// ---------------------------------------------------------------------------
+function menu(cfg) {
+  const qrow = QUALITIES.map((q) => ({
+    text: (cfg.quality === q ? "✅ " : "") + q,
+    callback_data: `q:${q}`,
+  }));
+  return {
+    inline_keyboard: [
+      qrow,
+      [{ text: cfg.fast ? "⚡️ حالت سریع: روشن" : "🐢 حالت سریع: خاموش", callback_data: "fast" }],
+      [{ text: `🌐 زبان مقصد: ${langLabel(cfg.target_lang)}`, callback_data: "langs" }],
+      [
+        {
+          text: cfg.no_prompt
+            ? "📝 پرامپت: خاموش"
+            : cfg.prompt
+              ? "📝 پرامپت: سفارشی"
+              : "📝 پرامپت: پیش‌فرض",
+          callback_data: "prompt_help",
+        },
+      ],
+      [
+        { text: "📊 وضعیت", callback_data: "status" },
+        { text: "🔁 اجرای مجدد", callback_data: "rerun" },
+      ],
+    ],
+  };
+}
+
+function settingsText(cfg) {
+  return [
+    "<b>⚙️ تنظیمات دوبله</b>",
+    "",
+    `کیفیت: <b>${esc(cfg.quality)}</b>`,
+    `زبان مقصد: <b>${esc(langLabel(cfg.target_lang))}</b> (${esc(cfg.target_lang)}) · مبدأ: <b>${esc(cfg.source_lang)}</b>`,
+    `حالت: <b>${cfg.fast ? "⚡️ سریع (هر تکه = یک اکانت، همه هم‌زمان)" : "🐢 معمولی (تا ۳ تکه در هر اکانت)"}</b>`,
+    `پرامپت: <b>${cfg.no_prompt ? "خاموش" : cfg.prompt ? "سفارشی" : "پیش‌فرض فارسی"}</b>`,
+    `پس‌زمینه: <b>${esc(cfg.background)}</b> · بازبینی: <b>روشن</b>`,
+    "",
+    "لینک ویدیو را بفرست تا شروع شود.",
+  ].join("\n");
+}
+
+async function sendSettings(env, chatId, cfg, note = "") {
+  const text = (note ? `${note}\n\n` : "") + settingsText(cfg);
+  return tg(env, "sendMessage", {
+    chat_id: chatId,
+    text,
+    parse_mode: "HTML",
+    reply_markup: menu(cfg),
+    disable_web_page_preview: true,
+  });
+}
+
+async function onCallback(cq, env) {
+  const chatId = String(cq.message?.chat?.id ?? cq.from?.id);
+  if (!allowed(env, chatId)) {
+    await tg(env, "answerCallbackQuery", { callback_query_id: cq.id, text: "⛔️ دسترسی نداری" });
+    return;
+  }
+  const data = cq.data || "";
+  const cfg = await getCfg(env, chatId);
+  const msgId = cq.message?.message_id;
+  let note = "";
+
+  if (data.startsWith("q:")) {
+    cfg.quality = data.slice(2);
+    await setCfg(env, chatId, cfg);
+    note = `✅ کیفیت: ${cfg.quality}`;
+  } else if (data === "fast") {
+    cfg.fast = !cfg.fast;
+    await setCfg(env, chatId, cfg);
+    note = cfg.fast ? "⚡️ حالت سریع روشن شد" : "🐢 حالت سریع خاموش شد";
+  } else if (data === "langs") {
+    await tg(env, "answerCallbackQuery", { callback_query_id: cq.id });
+    const rows = [];
+    for (let i = 0; i < LANGS.length; i += 3) {
+      rows.push(
+        LANGS.slice(i, i + 3).map(([c, label]) => ({
+          text: (cfg.target_lang === c ? "✅ " : "") + label,
+          callback_data: `lang:${c}`,
+        })),
+      );
+    }
+    rows.push([{ text: "↩️ برگشت", callback_data: "settings" }]);
+    return tg(env, "editMessageText", {
+      chat_id: chatId,
+      message_id: msgId,
+      text: "<b>🌐 زبان مقصد</b>\nیکی را انتخاب کن:",
+      parse_mode: "HTML",
+      reply_markup: { inline_keyboard: rows },
+    });
+  } else if (data.startsWith("lang:")) {
+    cfg.target_lang = data.slice(5);
+    await setCfg(env, chatId, cfg);
+    note = `✅ زبان مقصد: ${langLabel(cfg.target_lang)}`;
+  } else if (data === "prompt_help") {
+    await tg(env, "answerCallbackQuery", {
+      callback_query_id: cq.id,
+      text: "برای پرامپت سفارشی: /prompt متن دلخواه",
+      show_alert: true,
+    });
+    return;
+  } else if (data === "settings") {
+    await tg(env, "answerCallbackQuery", { callback_query_id: cq.id });
+    return tg(env, "editMessageText", {
+      chat_id: chatId,
+      message_id: msgId,
+      text: settingsText(cfg),
+      parse_mode: "HTML",
+      reply_markup: menu(cfg),
+    });
+  } else if (data === "status") {
+    await tg(env, "answerCallbackQuery", { callback_query_id: cq.id });
+    return sendStatus(env, chatId);
+  } else if (data === "rerun") {
+    await tg(env, "answerCallbackQuery", { callback_query_id: cq.id });
+    const last = await env.STATE.get(`chat:${chatId}`, "json");
+    if (!last?.url) {
+      return tg(env, "sendMessage", { chat_id: chatId, text: "لینکی برای اجرای مجدد ذخیره نشده؛ یک لینک بفرست." });
+    }
+    return startRun(env, chatId, last.url);
+  } else {
+    await tg(env, "answerCallbackQuery", { callback_query_id: cq.id });
+    return;
+  }
+
+  await tg(env, "answerCallbackQuery", { callback_query_id: cq.id, text: note });
+  return tg(env, "editMessageText", {
+    chat_id: chatId,
+    message_id: msgId,
+    text: settingsText(cfg),
+    parse_mode: "HTML",
+    reply_markup: menu(cfg),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch a run
+// ---------------------------------------------------------------------------
+async function startRun(env, chatId, videoUrl) {
+  const cfg = await getCfg(env, chatId);
+  const inputs = {
+    video_url: videoUrl,
+    target_lang: cfg.target_lang,
+    source_lang: cfg.source_lang || "en",
+    quality: cfg.quality,
+    parallel: "true",
+    max_parallel: cfg.fast ? "8" : "3",
+    auto_signup: "true",
+    tag: "",
+    stop_after_prepare: "false",
+    review: "true",
+    review_timeout: "180",
+    max_chunk_seconds: "57.5",
+    chunks_per_account: cfg.fast ? "1" : "3",
+    chunk_budget: cfg.fast ? "60" : "165",
+    prompt: cfg.prompt || "",
+    no_prompt: cfg.no_prompt ? "true" : "false",
+    background: cfg.background || "demucs",
+  };
+
+  const dispatchedAt = Date.now();
+  try {
+    await gh(env, `/repos/${env.GITHUB_REPO}/actions/workflows/${env.WORKFLOW}/dispatches`, {
+      method: "POST",
+      body: JSON.stringify({ ref: env.GITHUB_REF || "main", inputs }),
+    });
+  } catch (e) {
+    console.error("dispatch failed", e);
+    await tg(env, "sendMessage", {
+      chat_id: chatId,
+      text: `❌ ارسال به گیت‌هاب ناموفق بود:\n<code>${esc(e.message)}</code>`,
+      parse_mode: "HTML",
+    });
+    return;
+  }
+
+  const run = await findNewRun(env, dispatchedAt);
+  if (!run) {
+    await tg(env, "sendMessage", {
+      chat_id: chatId,
+      text:
+        "⚠️ ران ثبت شد ولی پیدا کردن شناسه‌اش طول کشید.\n" +
+        `لیست اجراها: https://github.com/${env.GITHUB_REPO}/actions`,
+      disable_web_page_preview: true,
+    });
+    return;
+  }
+
+  const rec = {
+    chat_id: chatId,
+    run_id: run.id,
+    head_sha: run.head_sha,
+    url: videoUrl,
+    quality: cfg.quality,
+    target_lang: cfg.target_lang,
+    fast: cfg.fast,
+    msg_id: null,
+    last_text: "",
+    review_sent: false,
+    created_at: Date.now(),
+  };
+
+  const text = await statusText(env, rec, run, null);
+  const sent = await tg(env, "sendMessage", {
+    chat_id: chatId,
+    text,
+    parse_mode: "HTML",
+    disable_web_page_preview: true,
+    reply_markup: {
+      inline_keyboard: [[{ text: "📄 صفحه‌ی اجرا", url: run.html_url }]],
+    },
+  });
+  if (sent.ok) {
+    rec.msg_id = sent.result.message_id;
+    rec.last_text = text;
+  }
+
+  await env.STATE.put(`run:${run.id}`, JSON.stringify(rec));
+  await env.STATE.put(`chat:${chatId}`, JSON.stringify({ run_id: run.id, url: videoUrl }));
+}
+
+async function findNewRun(env, sinceMs) {
+  for (let i = 0; i < 12; i++) {
+    const list = await gh(
+      env,
+      `/repos/${env.GITHUB_REPO}/actions/workflows/${env.WORKFLOW}/runs?per_page=10`,
+    );
+    for (const r of list.workflow_runs || []) {
+      if (new Date(r.created_at).getTime() < sinceMs - 15000) continue;
+      // another chat may have dispatched at the same moment: never steal a
+      // run that is already tracked by the bot
+      if (await env.STATE.get(`run:${r.id}`)) continue;
+      const chat = await env.STATE.get(`chat:${r.id}`, "json");
+      if (chat) continue;
+      return r;
+    }
+    await sleep(2000);
+  }
+  return null;
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ---------------------------------------------------------------------------
+// Polling
+// ---------------------------------------------------------------------------
+async function pollAll(env) {
+  let cursor;
+  do {
+    const page = await env.STATE.list({ prefix: "run:", cursor });
+    for (const k of page.keys) {
+      try {
+        await pollOne(env, k.name);
+      } catch (e) {
+        console.error("poll", k.name, e.message);
+      }
+    }
+    cursor = page.list_complete ? null : page.cursor;
+  } while (cursor);
+}
+
+async function pollOne(env, key) {
+  const rec = await env.STATE.get(key, "json");
+  if (!rec || rec.final_sent) return;
+
+  const run = await gh(env, `/repos/${env.GITHUB_REPO}/actions/runs/${rec.run_id}`);
+  const jobs = await gh(env, `/repos/${env.GITHUB_REPO}/actions/runs/${rec.run_id}/jobs`);
+
+  if (run.status !== "completed") {
+    const text = await statusText(env, rec, run, jobs);
+    if (text !== rec.last_text) {
+      rec.last_text = text;
+      await env.STATE.put(key, JSON.stringify(rec));
+      if (rec.msg_id) {
+        await tg(env, "editMessageText", {
+          chat_id: rec.chat_id,
+          message_id: rec.msg_id,
+          text,
+          parse_mode: "HTML",
+          disable_web_page_preview: true,
+          reply_markup: {
+            inline_keyboard: [[{ text: "📄 صفحه‌ی اجرا", url: run.html_url }]],
+          },
+        });
+      }
+    }
+    await maybeSendReview(env, rec, run);
+    return;
+  }
+
+  // completed
+  await maybeSendReview(env, rec, run);
+
+  const release = await findRelease(env, rec.run_id);
+  if (!release && run.conclusion === "success") {
+    // merge.json is written after the upload, but give the API a moment.
+    const waited = Date.now() - (rec.completed_seen || 0);
+    if (!rec.completed_seen) {
+      rec.completed_seen = Date.now();
+      await env.STATE.put(key, JSON.stringify(rec));
+      return;
+    }
+    if (waited < 5 * 60 * 1000) return;
+  }
+
+  const ok = run.conclusion === "success";
+  const assets = ((release && release.assets) || []).filter((a) => /^dubbed_/.test(a.name));
+  const dl = assets.length ? assets[0].browser_download_url : null;
+
+  const rows = [];
+  if (dl) rows.push([{ text: "⬇️ دانلود ویدیو", url: dl }]);
+  if (release) rows.push([{ text: "📦 صفحه‌ی Release", url: release.html_url }]);
+  rows.push([{ text: "📄 جزئیات اجرا", url: run.html_url }]);
+
+  let text;
+  if (ok) {
+    const size = assets.length ? `${Math.round(assets[0].size / 1048576)}MB` : "";
+    text = [
+      "🎬 <b>دوبله آماده شد</b>",
+      "",
+      `کیفیت: <b>${esc(rec.quality)}</b> · زبان: <b>${esc(langLabel(rec.target_lang))}</b>`,
+      release ? `ریلیز: <code>${esc(release.tag_name)}</code>${size ? ` · ${size}` : ""}` : "فایل نهایی در آرتیفکت‌های اجرا است.",
+      "",
+      "برای دانلود روی دکمه بزن.",
+    ].join("\n");
+  } else {
+    const failed = jobs ? failedJobs(jobs.jobs) : [];
+    text = [
+      "❌ <b>اجرا ناموفق بود</b>",
+      "",
+      `نتیجه: <code>${esc(run.conclusion)}</code>`,
+      failed.length ? `جاب‌های ناموفق: ${failed.map((n) => `<code>${esc(n)}</code>`).join("، ")}` : "",
+      "",
+      "لاگ را در صفحه‌ی اجرا ببین.",
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+
+  const sent = await tg(env, "sendMessage", {
+    chat_id: rec.chat_id,
+    text,
+    parse_mode: "HTML",
+    disable_web_page_preview: true,
+    reply_markup: { inline_keyboard: rows },
+  });
+
+  if (sent.ok) {
+    rec.final_sent = true;
+    if (rec.msg_id) {
+      await tg(env, "editMessageText", {
+        chat_id: rec.chat_id,
+        message_id: rec.msg_id,
+        text: ok ? "✅ دوبله تمام شد — جزئیات و لینک دانلود در پیام بعدی." : "❌ اجرا ناموفق شد — جزئیات در پیام بعدی.",
+      });
+    }
+    await env.STATE.delete(key);
+    const chat = await env.STATE.get(`chat:${rec.chat_id}`, "json");
+    if (chat && String(chat.run_id) === String(rec.run_id)) {
+      await env.STATE.put(
+        `chat:${rec.chat_id}`,
+        JSON.stringify({ ...chat, finished_at: Date.now(), conclusion: run.conclusion }),
+      );
+    }
+  }
+}
+
+function failedJobs(jobs) {
+  return (jobs || [])
+    .filter((j) => j.conclusion && !["success", "skipped", "neutral"].includes(j.conclusion))
+    .map((j) => j.name);
+}
+
+async function maybeSendReview(env, rec, run) {
+  if (rec.review_sent) return;
+  const status = await findStatus(env, run.head_sha, `review-studio-${rec.run_id}`);
+  if (!status || status.state !== "pending" || !status.target_url) return;
+
+  rec.review_sent = true;
+  rec.review_url = status.target_url;
+  await env.STATE.put(`run:${rec.run_id}`, JSON.stringify(rec));
+
+  await tg(env, "sendMessage", {
+    chat_id: rec.chat_id,
+    text: [
+      "🎧 <b>استودیوی بازبینی باز شد</b>",
+      "",
+      "تکه‌ها را گوش بده، متن را ویرایش کن و هر تکه را تأیید کن.",
+      "وقتی همه تأیید شدند، از داخل استودیو <b>Merge &amp; Produce</b> را بزن.",
+      "",
+      "<i>لینک تا وقتی جاب روی رانر است باز می‌ماند (پیش‌فرض ۱۸۰ دقیقه).</i>",
+    ].join("\n"),
+    parse_mode: "HTML",
+    disable_web_page_preview: true,
+    reply_markup: {
+      inline_keyboard: [
+        [{ text: "🎧 باز کردن استودیو", url: status.target_url }],
+        [{ text: "📄 جزئیات اجرا", url: run.html_url }],
+      ],
+    },
+  });
+}
+
+async function findStatus(env, sha, context) {
+  if (!sha) return null;
+  const list = await gh(env, `/repos/${env.GITHUB_REPO}/commits/${sha}/statuses?per_page=100`);
+  return (list || [])
+    .filter((s) => s.context === context)
+    .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))[0] || null;
+}
+
+async function findRelease(env, runId) {
+  const list = await gh(env, `/repos/${env.GITHUB_REPO}/releases?per_page=30`);
+  return (
+    (list || []).find((r) => r.tag_name === `review-${runId}` || r.tag_name === `dub-${runId}`) || null
+  );
+}
+
+async function statusText(env, rec, run, jobsPayload) {
+  if (!run) run = await gh(env, `/repos/${env.GITHUB_REPO}/actions/runs/${rec.run_id}`);
+  const jobs = jobsPayload
+    ? jobsPayload.jobs
+    : (await gh(env, `/repos/${env.GITHUB_REPO}/actions/runs/${rec.run_id}/jobs`)).jobs;
+
+  const accounts = jobs.filter((j) => j.name.startsWith("Account runner"));
+  const accDone = accounts.filter((j) => j.status === "completed").length;
+  const accFailed = accounts.filter((j) => j.conclusion && j.conclusion !== "success").length;
+  const prep = jobs.find((j) => j.name.startsWith("Main runner: download"));
+  const review = jobs.find((j) => j.name.startsWith("Review studio"));
+  const merge = jobs.find((j) => j.name.startsWith("Main runner: merge"));
+
+  let stage;
+  if (run.status === "queued") stage = "⏳ در صفِ رانر گیت‌هاب";
+  else if (prep && prep.status !== "completed") stage = "📥 دانلود و برش ویدیو";
+  else if (accounts.some((j) => j.status === "in_progress") || accDone < accounts.length)
+    stage = `🎙 دوبله — ${accDone}/${accounts.length || "?"} اکانت تمام شد${accFailed ? ` (${accFailed} ناموفق)` : ""}`;
+  else if (review && review.status === "in_progress") stage = "🎧 آماده‌سازی استودیو (Demucs روی رانر)";
+  else if (review && review.status === "completed") stage = "🏁 آماده‌سازی خروجی نهایی";
+  else if (merge && merge.status === "in_progress") stage = "🧩 مرج و ساخت خروجی";
+  else stage = "🔄 در حال اجرا";
+
+  const started = new Date(run.run_started_at || run.created_at).getTime();
+  const mins = Math.max(0, Math.round((Date.now() - started) / 60000));
+
+  return [
+    "🚀 <b>ران دوبله ثبت شد</b>",
+    "",
+    `کیفیت: <b>${esc(rec.quality)}</b> · زبان: <b>${esc(langLabel(rec.target_lang))}</b>`,
+    `وضعیت: ${stage}`,
+    `زمان: <b>${mins}</b> دقیقه`,
+    "",
+    `<a href="${esc(run.html_url)}">مشاهده در گیت‌هاب</a>`,
+  ].join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// /status and /cancel
+// ---------------------------------------------------------------------------
+async function sendStatus(env, chatId) {
+  const chat = await env.STATE.get(`chat:${chatId}`, "json");
+  if (!chat?.run_id) {
+    return tg(env, "sendMessage", {
+      chat_id: chatId,
+      text: "ران فعالی نداری. یک لینک ویدیو بفرست.",
+      disable_web_page_preview: true,
+    });
+  }
+
+  const rec = await env.STATE.get(`run:${chat.run_id}`, "json");
+  if (!rec) {
+    const link = `https://github.com/${env.GITHUB_REPO}/actions/runs/${chat.run_id}`;
+    const verdict = chat.conclusion === "success" ? "✅ موفق" : chat.conclusion ? `❌ ${chat.conclusion}` : "";
+    return tg(env, "sendMessage", {
+      chat_id: chatId,
+      text: `آخرین ران تمام شده است. ${verdict}\n${link}`,
+      disable_web_page_preview: true,
+    });
+  }
+
+  const run = await gh(env, `/repos/${env.GITHUB_REPO}/actions/runs/${rec.run_id}`);
+  const text = await statusText(env, rec, run, null);
+  return tg(env, "sendMessage", {
+    chat_id: chatId,
+    text,
+    parse_mode: "HTML",
+    disable_web_page_preview: true,
+    reply_markup: {
+      inline_keyboard: [[{ text: "📄 صفحه‌ی اجرا", url: run.html_url }]],
+    },
+  });
+}
+
+async function cancelRun(env, chatId) {
+  const chat = await env.STATE.get(`chat:${chatId}`, "json");
+  if (!chat?.run_id) {
+    return tg(env, "sendMessage", { chat_id: chatId, text: "ران فعالی برای لغو نیست." });
+  }
+  try {
+    await gh(env, `/repos/${env.GITHUB_REPO}/actions/runs/${chat.run_id}/cancel`, { method: "POST" });
+    await env.STATE.delete(`run:${chat.run_id}`);
+    return tg(env, "sendMessage", { chat_id: chatId, text: `🛑 درخواست لغو ران <code>${chat.run_id}</code> ثبت شد.`, parse_mode: "HTML" });
+  } catch (e) {
+    return tg(env, "sendMessage", { chat_id: chatId, text: `❌ لغو ناموفق: <code>${esc(e.message)}</code>`, parse_mode: "HTML" });
+  }
+}
+
+// Small hooks so the bot can be smoke-tested without Cloudflare (see test/).
+export const __test = { onUpdate, pollAll, startRun, sendStatus, statusText, findNewRun };
