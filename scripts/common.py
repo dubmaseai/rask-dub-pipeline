@@ -214,13 +214,20 @@ def get_or_create_backend_user(id_token: str, email: str) -> dict:
     r = S.get(f"{RST}/api/accounts/v1/users/current", headers=h, timeout=30)
     if r.status_code == 200:
         return r.json()
-    # New Cognito user: create the backend record.
+    # New Cognito user: create the backend record. The API wants the IdToken in
+    # the body as well as in the Authorization header.
     r = S.post(f"{RST}/api/accounts/v1/users", headers=h,
-               json={"email": email, "referral": ""}, timeout=30)
-    if r.status_code not in (200, 201):
+               json={"email": email, "referral_id": "", "token": id_token},
+               timeout=30)
+    if r.status_code in (200, 201):
+        data = r.json()
+        if isinstance(data, dict) and data.get("id"):
+            return data
+    elif "already exists" not in r.text.lower():
         raise RuntimeError(f"create backend user failed: {r.status_code} {r.text[:300]}")
     r = S.get(f"{RST}/api/accounts/v1/users/current", headers=h, timeout=30)
-    r.raise_for_status()
+    if r.status_code != 200:
+        raise RuntimeError(f"backend user lookup failed: {r.status_code} {r.text[:300]}")
     return r.json()
 
 
