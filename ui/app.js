@@ -4,7 +4,7 @@ const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
 let STATE = null;
-let currentChunk = 0;
+let currentChunk = "all";
 let activeSeg = null;          // segment id of the last interacted card
 let nowPlaying = null;         // {kind:'seg'|'chunk', key, title}
 const peaksCache = new Map();  // url -> {peaks, duration}
@@ -229,7 +229,31 @@ function renderStats() {
 
 function renderChunks() {
   const list = $("#chunk-list");
+  const allBox = $("#all-item");
   list.innerHTML = "";
+  allBox.innerHTML = "";
+
+  let total = 0, approved = 0;
+  STATE.chunks.forEach((c) => c.segments.forEach((s) => { total++; if (s.approved) approved++; }));
+  const accounts = new Set(STATE.chunks.map((c) => c.account)).size;
+
+  const allEl = document.createElement("div");
+  if (STATE.chunks.length > 1) {
+  allEl.className = "chunk-item all-item" + (currentChunk === "all" ? " active" : "");
+  allEl.innerHTML = `
+    <div class="row1">
+      <span class="name">📚 همه‌ی چانک‌ها</span>
+      <span class="chip ${approved === total ? "ok" : ""}">${approved}/${total}</span>
+    </div>
+    <div class="meta"><span>${STATE.chunks.length} چانک · ${accounts} اکانت</span><span>یک صفحه</span></div>`;
+  allEl.addEventListener("click", () => {
+    currentChunk = "all";
+    renderChunks();
+    renderSegments();
+  });
+  allBox.appendChild(allEl);
+  }
+
   STATE.chunks.forEach((c) => {
     const done = c.segments.filter((s) => s.approved).length;
     const pct = c.segments.length ? (done / c.segments.length) * 100 : 0;
@@ -273,92 +297,150 @@ function chipFor(seg) {
   return `<span class="chip">در انتظار</span>`;
 }
 
-function renderSegments() {
-  const chunk = STATE.chunks.find((c) => c.index === currentChunk);
-  const wrap = $("#segments");
-  wrap.innerHTML = "";
-  if (!chunk) return;
+/* Waveforms are heavy with 20 chunks x 7 segments, so they are decoded only
+   when the card approaches the viewport. */
+const waveObserver = new IntersectionObserver((entries) => {
+  for (const e of entries) {
+    if (!e.isIntersecting) continue;
+    waveObserver.unobserve(e.target);
+    const url = e.target.dataset.audio;
+    if (url) loadPeaksInto(e.target, url, null);
+  }
+}, { rootMargin: "400px" });
 
-  $("#chunk-header").innerHTML = `
-    <div>
-      <h2>چانک ${chunk.index + 1} <span class="badge">${chunk.account || ""}</span></h2>
-      <div class="sub">بازه‌ی <bdi dir="ltr">${tc(chunk.start)}</bdi> تا <bdi dir="ltr">${tc(chunk.end)}</bdi> · ${chunk.segments.length} سگمنت · پروژه ${String(chunk.project_id || "").slice(0, 8)}</div>
+function makeCard(chunk, seg, i) {
+  const card = document.createElement("article");
+  card.className = "seg" + (seg.approved ? " approved" : "") + (seg.dirty ? " dirty" : "");
+  card.dataset.id = seg.id;
+  card.innerHTML = `
+    <div class="seg-head">
+      <span class="idx">${i + 1}</span>
+      <span class="tc">${tc(chunk.start + seg.start)} → ${tc(chunk.start + seg.end)}</span>
+      ${chipFor(seg)}
+    </div>
+    <div class="src">${escapeHtml(seg.src_text || "")}</div>
+    <textarea rows="2" spellcheck="false">${escapeHtml(seg.dst_text)}</textarea>
+    <canvas class="wave-mini" height="34"></canvas>
+    <div class="seg-actions">
+      <button class="play" data-act="play">▶ پخش</button>
+      <button class="regen" data-act="regen">⟳ بازتولید</button>
+      <button class="approve ${seg.approved ? "on" : ""}" data-act="approve">${seg.approved ? "✓ تأیید شد" : "✓ تأیید"}</button>
+      <span class="save-state"></span>
     </div>`;
 
-  chunk.segments.forEach((seg, i) => {
-    const card = document.createElement("article");
-    card.className = "seg" + (seg.approved ? " approved" : "") + (seg.dirty ? " dirty" : "");
-    card.dataset.id = seg.id;
-    card.innerHTML = `
-      <div class="seg-head">
-        <span class="idx">${i + 1}</span>
-        <span class="tc">${tc(chunk.start + seg.start)} → ${tc(chunk.start + seg.end)}</span>
-        ${chipFor(seg)}
-      </div>
-      <div class="src">${escapeHtml(seg.src_text || "")}</div>
-      <textarea rows="2" spellcheck="false">${escapeHtml(seg.dst_text)}</textarea>
-      <canvas class="wave-mini" height="34"></canvas>
-      <div class="seg-actions">
-        <button class="play" data-act="play">▶ پخش</button>
-        <button class="regen" data-act="regen">⟳ بازتولید</button>
-        <button class="approve ${seg.approved ? "on" : ""}" data-act="approve">${seg.approved ? "✓ تأیید شد" : "✓ تأیید"}</button>
-        <span class="save-state"></span>
-      </div>`;
+  const ta = card.querySelector("textarea");
+  const stateEl = card.querySelector(".save-state");
+  const canvas = card.querySelector(".wave-mini");
 
-    const ta = card.querySelector("textarea");
-    const stateEl = card.querySelector(".save-state");
-    const canvas = card.querySelector(".wave-mini");
+  canvas.dataset.audio = seg.audio_url;
+  waveObserver.observe(canvas);
 
-    loadPeaksInto(canvas, seg.audio_url, null);
-
-    let saveTimer = null;
-    ta.addEventListener("input", () => {
-      activeSeg = seg.id;
-      card.classList.add("dirty");
-      stateEl.textContent = "ذخیره‌نشده…";
-      clearTimeout(saveTimer);
-      saveTimer = setTimeout(() => saveText(seg, ta.value, card, stateEl), 700);
-    });
-    ta.addEventListener("focus", () => (activeSeg = seg.id));
-    ta.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-        e.preventDefault();
-        regen(seg, ta.value, card);
-      }
-    });
-
-    card.querySelector('[data-act="play"]').addEventListener("click", () => {
-      activeSeg = seg.id;
-      playUrl(seg.audio_url, `چانک ${chunk.index + 1} · سگمنت ${i + 1}`, seg.id, "seg");
-    });
-    card.querySelector('[data-act="regen"]').addEventListener("click", () => {
-      activeSeg = seg.id;
-      regen(seg, ta.value, card);
-    });
-    card.querySelector('[data-act="approve"]').addEventListener("click", async (e) => {
-      activeSeg = seg.id;
-      const btn = e.currentTarget;
-      const next = !seg.approved;
-      btn.disabled = true;
-      try {
-        const res = await api(`/api/segment/${seg.id}/approve`, { method: "POST", body: { approved: next } });
-        seg.approved = next;
-        if (next) seg.dirty = false;
-        card.classList.toggle("approved", next);
-        btn.classList.toggle("on", next);
-        btn.textContent = next ? "✓ تأیید شد" : "✓ تأیید";
-        card.querySelector(".chip").outerHTML = chipFor(seg);
-        renderStats();
-        renderChunks();
-      } catch (err) {
-        toast("خطا در تأیید: " + err.message, "err");
-      } finally {
-        btn.disabled = false;
-      }
-    });
-
-    wrap.appendChild(card);
+  let saveTimer = null;
+  ta.addEventListener("input", () => {
+    activeSeg = seg.id;
+    card.classList.add("dirty");
+    stateEl.textContent = "ذخیره‌نشده…";
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => saveText(seg, ta.value, card, stateEl), 700);
   });
+  ta.addEventListener("focus", () => (activeSeg = seg.id));
+  ta.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      regen(seg, ta.value, card);
+    }
+  });
+
+  card.querySelector('[data-act="play"]').addEventListener("click", () => {
+    activeSeg = seg.id;
+    playUrl(seg.audio_url, `چانک ${chunk.index + 1} · سگمنت ${i + 1}`, seg.id, "seg");
+  });
+  card.querySelector('[data-act="regen"]').addEventListener("click", () => {
+    activeSeg = seg.id;
+    regen(seg, ta.value, card);
+  });
+  card.querySelector('[data-act="approve"]').addEventListener("click", async (e) => {
+    activeSeg = seg.id;
+    const btn = e.currentTarget;
+    const next = !seg.approved;
+    btn.disabled = true;
+    try {
+      await api(`/api/segment/${seg.id}/approve`, { method: "POST", body: { approved: next } });
+      seg.approved = next;
+      if (next) seg.dirty = false;
+      card.classList.toggle("approved", next);
+      btn.classList.toggle("on", next);
+      btn.textContent = next ? "✓ تأیید شد" : "✓ تأیید";
+      card.querySelector(".chip").outerHTML = chipFor(seg);
+      renderStats();
+      renderChunks();
+    } catch (err) {
+      toast("خطا در تأیید: " + err.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  return card;
+}
+
+async function approveChunk(index) {
+  try {
+    await api("/api/approve-all?chunk=" + index, { method: "POST", body: { approved: true } });
+    const chunk = STATE.chunks.find((c) => c.index === index);
+    if (chunk) chunk.segments.forEach((s) => { s.approved = true; s.dirty = false; });
+    renderStats();
+    renderChunks();
+    renderSegmentsKeepingScroll();
+    toast("همه‌ی سگمنت‌های چانک " + (index + 1) + " تأیید شدند", "ok");
+  } catch (e) { toast("خطا: " + e.message, "err"); }
+}
+
+function renderSegmentsKeepingScroll() {
+  const y = window.scrollY;
+  renderSegments();
+  window.scrollTo(0, y);
+}
+
+function renderSegments() {
+  const wrap = $("#segments");
+  wrap.innerHTML = "";
+  const all = currentChunk === "all" && STATE.chunks.length > 1;
+  const chunks = all ? STATE.chunks
+    : STATE.chunks.filter((c) => currentChunk === "all" || c.index === currentChunk);
+  if (!chunks.length) return;
+
+  const segCount = chunks.reduce((n, c) => n + c.segments.length, 0);
+  if (all) {
+    $("#chunk-header").innerHTML = `
+      <div>
+        <h2>همه‌ی چانک‌ها و اکانت‌ها</h2>
+        <div class="sub">${STATE.chunks.length} چانک · ${segCount} سگمنت · همه در یک صفحه (${new Set(STATE.chunks.map((c) => c.account)).size} اکانت)</div>
+      </div>`;
+  } else {
+    const chunk = chunks[0];
+    $("#chunk-header").innerHTML = `
+      <div>
+        <h2>چانک ${chunk.index + 1} <span class="badge">${chunk.account || ""}</span></h2>
+        <div class="sub">بازه‌ی <bdi dir="ltr">${tc(chunk.start)}</bdi> تا <bdi dir="ltr">${tc(chunk.end)}</bdi> · ${chunk.segments.length} سگمنت · پروژه ${String(chunk.project_id || "").slice(0, 8)}</div>
+      </div>`;
+  }
+
+  for (const chunk of chunks) {
+    if (all) {
+      const sec = document.createElement("div");
+      sec.className = "chunk-sec";
+      sec.innerHTML = `
+        <div>
+          <h3>چانک ${chunk.index + 1} <span class="badge">${chunk.account || ""}</span></h3>
+          <div class="sub"><bdi dir="ltr">${tc(chunk.start)} → ${tc(chunk.end)}</bdi> · ${chunk.segments.length} سگمنت</div>
+        </div>
+        <button class="ghost small sec-approve">✓ تأیید این چانک</button>`;
+      sec.querySelector(".sec-approve").addEventListener("click", () => approveChunk(chunk.index));
+      wrap.appendChild(sec);
+    }
+    chunk.segments.forEach((seg, i) => wrap.appendChild(makeCard(chunk, seg, i)));
+  }
 }
 
 function escapeHtml(s) {
@@ -479,17 +561,15 @@ document.addEventListener("keydown", (e) => {
 });
 
 $("#approve-chunk-all").addEventListener("click", async () => {
-  try {
-    await api("/api/approve-all?chunk=" + currentChunk, { method: "POST", body: { approved: true } });
-    await loadState();
-    toast("همه‌ی سگمنت‌های این چانک تأیید شدند", "ok");
-  } catch (e) { toast("خطا: " + e.message, "err"); }
+  if (currentChunk === "all") { toast("یک چانک را انتخاب کن یا از دکمه‌ی هر بخش استفاده کن", "err"); return; }
+  await approveChunk(currentChunk);
 });
 
 /* -------------------------------------------------------------- bootstrap */
 async function loadState() {
   STATE = await api("/api/state");
-  if (!STATE.chunks.find((c) => c.index === currentChunk)) currentChunk = STATE.chunks[0]?.index ?? 0;
+  if (currentChunk !== "all" && !STATE.chunks.find((c) => c.index === currentChunk))
+    currentChunk = STATE.chunks.length > 1 ? "all" : (STATE.chunks[0]?.index ?? 0);
   if (STATE.quality) $("#quality").value = STATE.quality;
   renderStats();
   renderChunks();
