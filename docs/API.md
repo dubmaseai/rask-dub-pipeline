@@ -27,8 +27,10 @@ x-amz-target: AWSCognitoIdentityProviderService.ResendConfirmationCode
 | Method | Path | Notes |
 |---|---|---|
 | GET | `https://rst.rask.ai/api/accounts/v1/users/current` | backend user record |
-| POST | `https://rst.rask.ai/api/accounts/v1/users` | body `{"email": "...", "referral": ""}` |
-| GET | `https://app.rask.ai/api/space` | list spaces (default `My Teamspace`) |
+| POST | `https://rst.rask.ai/api/accounts/v1/users` | body `{"email": "...", "referral_id": "", "token": "<IdToken>"}` — `token` is mandatory (422 without it) |
+| GET | `https://app.rask.ai/api/user` | app user record (also exposes credits) |
+| POST | `https://app.rask.ai/api/user` | body `{"attribution": {}, "referral_id": "", "linkedin": null, "microsoft_ads": null, "openai_ads": null}` — **creates the default space too**; `409` if the user exists |
+| GET | `https://app.rask.ai/api/space` | list spaces (default `My Teamspace`, `is_default: true`) |
 | POST | `https://app.rask.ai/api/space` | body `{"name": "My Teamspace"}` |
 
 Every project call needs `?space_id=<id>`.
