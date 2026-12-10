@@ -232,13 +232,26 @@ def get_or_create_backend_user(id_token: str, email: str) -> dict:
 
 
 def get_or_create_space(id_token: str) -> str:
+    """
+    The app creates the user record *and* a default space in one call
+    (`POST /api/user`), so we bootstrap there first and then read the space.
+    """
     h = auth_headers(id_token)
+    r = S.get(f"{APP}/api/user", headers=h, timeout=30)
+    if r.status_code != 200:
+        body = {"attribution": {}, "referral_id": "", "linkedin": None,
+                "microsoft_ads": None, "openai_ads": None}
+        r = S.post(f"{APP}/api/user", headers=h, json=body, timeout=30)
+        if r.status_code not in (200, 201, 409):
+            raise RuntimeError(f"create app user failed: {r.status_code} {r.text[:300]}")
+
     r = S.get(f"{APP}/api/space", headers=h, timeout=30)
     if r.status_code == 200:
         data = r.json()
         spaces = data if isinstance(data, list) else data.get("items", [])
         if spaces:
-            return spaces[0]["id"]
+            default = [s for s in spaces if s.get("is_default")] or spaces
+            return default[0]["id"]
     r = S.post(f"{APP}/api/space", headers=h,
                json={"name": "My Teamspace", "color": "#3d3de9"}, timeout=30)
     if r.status_code not in (200, 201):
@@ -269,8 +282,10 @@ def create_account(max_attempts: int = 10, log_fn=log) -> dict:
         except Exception as e:
             log_fn(f"[account] login failed: {e}")
             continue
-        user = get_or_create_backend_user(tok["IdToken"], email)
+        # Mirror the web app: app user + default space first, then the
+        # library/accounts record used by the media + project APIs.
         space_id = get_or_create_space(tok["IdToken"])
+        user = get_or_create_backend_user(tok["IdToken"], email)
         log_fn(f"[account] ready user={user.get('id')} space={space_id}")
         return {
             "email": email,
