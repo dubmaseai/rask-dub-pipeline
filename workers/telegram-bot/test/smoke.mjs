@@ -58,24 +58,39 @@ globalThis.fetch = async (url, init = {}) => {
   return json({ message: "not mocked" }, 404);
 };
 
-// KV stub
+// Durable Object stub: same semantics as StateDO, backed by a Map.
 const kv = new Map();
-const STATE = {
-  async get(key, type) {
+async function stateCall(body) {
+  const { op, key, value, prefix = "", type } = body;
+  if (op === "get") {
     const v = kv.get(key);
     if (v == null) return null;
     return type === "json" ? JSON.parse(v) : v;
-  },
-  async put(key, value) {
+  }
+  if (op === "put") {
     kv.set(key, value);
-  },
-  async delete(key) {
+    return true;
+  }
+  if (op === "delete") {
     kv.delete(key);
-  },
-  async list({ prefix = "" } = {}) {
+    return true;
+  }
+  if (op === "list") {
     const keys = [...kv.keys()].filter((k) => k.startsWith(prefix)).map((name) => ({ name }));
-    return { keys, list_complete: true, cursor: undefined };
-  },
+    return { keys, list_complete: true };
+  }
+  throw new Error(`bad op ${op}`);
+}
+
+const STATE = {
+  idFromName: () => "global",
+  get: () => ({
+    async fetch(_url, init) {
+      return new Response(JSON.stringify(await stateCall(JSON.parse(init.body))), {
+        headers: { "content-type": "application/json" },
+      });
+    },
+  }),
 };
 
 const env = {

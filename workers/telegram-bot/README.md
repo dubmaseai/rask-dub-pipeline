@@ -15,7 +15,7 @@ secret اضافه.
 ```
 Telegram ──webhook──► Worker (Cloudflare)
                         ├─ POST workflow_dispatch
-                        ├─ KV: chat → run + settings
+                        ├─ Durable Object: chat → run + settings
                         └─ cron هر ۱ دقیقه → GitHub API
                               ├─ در حال دوبله → ویرایش پیام
                               ├─ استودیو باز → لینک + دکمه
@@ -27,8 +27,8 @@ Telegram ──webhook──► Worker (Cloudflare)
 - اکانت Cloudflare (پلن رایگان کافی است)
 - ربات تلگرام از [@BotFather](https://t.me/BotFather) و توکن آن
 - توکن GitHub (classic) با اسکوپ `repo` و `workflow`
-- توکن Cloudflare با دسترسی **Workers Scripts:Edit** و **Workers KV Storage:Edit**
-  (به‌همراه Account ID)
+- توکن Cloudflare با دسترسی **Workers Scripts:Edit** (به‌همراه Account ID).
+  state روی یک Durable Object می‌نشیند، پس به KV جداگانه یا دسترسی KV نیاز نیست.
 
 ## نصب سریع
 
@@ -45,7 +45,7 @@ ALLOWED_CHAT_IDS="123456789" \
 
 اسکریپت این کارها را می‌کند:
 
-- KV namespace به نام `STATE` می‌سازد و id را در `wrangler.toml` می‌گذارد
+- worker را deploy می‌کند (Durable Object با migration ساخته می‌شود)
 - secretها را ست می‌کند (`TELEGRAM_BOT_TOKEN`, `GITHUB_TOKEN`,
   `WEBHOOK_SECRET` تصادفی, `ALLOWED_CHAT_IDS`)
 - worker را deploy می‌کند
@@ -57,7 +57,7 @@ ALLOWED_CHAT_IDS="123456789" \
 ```bash
 npm install
 npx wrangler login
-npx wrangler kv namespace create STATE     # id را در wrangler.toml بگذار
+npx wrangler deploy
 npx wrangler secret put TELEGRAM_BOT_TOKEN
 npx wrangler secret put GITHUB_TOKEN
 npx wrangler secret put WEBHOOK_SECRET
@@ -70,8 +70,8 @@ curl -F "url=https://<worker>.workers.dev/telegram" \
      "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook"
 ```
 
-> `ALLOWED_CHAT_IDS` اگر خالی بماند ربات برای همه باز است. برای اولین اجرا
-> یک پیام به ربات بفرست؛ اگر رد شد، شناسه‌ی چت را از همان پیام بردار و اضافه کن.
+> `ALLOWED_CHAT_IDS` اگر خالی بماند ربات برای همه باز است. `/id` را بفرست،
+> عدد را در `ALLOWED_CHAT_IDS` بگذار و دوباره deploy کن (secret را به‌روز کن).
 
 ## استفاده
 
@@ -81,6 +81,7 @@ curl -F "url=https://<worker>.workers.dev/telegram" \
 - `/prompt متن دلخواه` — پرامپت سفارشی برای ران بعدی
 - `/prompt default` — برگشت به پرامپت پیش‌فرض فارسی مخزن
 - `/prompt off` — ارسال نکردن هیچ پرامپتی
+- `/id` — شناسه‌ی چت (برای `ALLOWED_CHAT_IDS`)
 - `/status`، `/cancel`، `/help`
 
 **حالت سریع** (پیش‌فرض روشن): `chunks_per_account=1` و `max_parallel=8`،
@@ -112,7 +113,7 @@ npx wrangler tail          # لاگ زنده
 npx wrangler deployments   # تاریخچه
 ```
 
-- «⛔️ این ربات خصوصی است» → شناسه‌ی چت را به `ALLOWED_CHAT_IDS` اضافه کن
+- «⛔️ این ربات خصوصی است» → شناسه‌ی چت را به `ALLOWED_CHAT_IDS` اضافه کن (یا `/id`)
 - webhook 403 → مقدار `WEBHOOK_SECRET` با `secret_token` تلگرام یکی نیست
 - dispatch 404/422 → نام ورک‌فلو یا مقدار یکی از ورودی‌ها (مثلاً `quality`)
   با `dub.yml` نمی‌خواند

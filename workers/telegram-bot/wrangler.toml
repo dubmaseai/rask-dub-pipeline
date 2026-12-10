@@ -13,9 +13,15 @@ GITHUB_REPO = "dubmaseai/rask-dub-pipeline"
 WORKFLOW = "dub.yml"
 GITHUB_REF = "main"
 
-[[kv_namespaces]]
-binding = "STATE"
-id = "REPLACE_WITH_KV_ID"
+# State lives in a single SQLite-backed Durable Object: the bot needs only the
+# Workers permission to deploy, no separate KV namespace to create.
+[[durable_objects.bindings]]
+name = "STATE"
+class_name = "StateDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["StateDO"]
 
 [triggers]
 crons = ["* * * * *"]

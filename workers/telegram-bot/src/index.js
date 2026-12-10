@@ -39,6 +39,73 @@ const DEFAULT_CFG = {
   background: "demucs",
 };
 
+/**
+ * Tiny key/value store on a single Durable Object (SQLite-backed).
+ *
+ * KV would be the obvious choice, but a token that can deploy Workers does not
+ * necessarily have "Workers KV Storage:Edit"; Durable Objects need only the
+ * Workers permission, and the bot's state is a handful of keys anyway.
+ */
+export class StateDO {
+  constructor(ctx) {
+    this.sql = ctx.storage.sql;
+    this.sql.exec("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
+  }
+
+  async fetch(req) {
+    const { op, key, value, prefix = "", type } = await req.json();
+    if (op === "get") {
+      const rows = [...this.sql.exec("SELECT v FROM kv WHERE k = ?", key)];
+      if (!rows.length) return Response.json(null);
+      return Response.json(type === "json" ? JSON.parse(rows[0].v) : rows[0].v);
+    }
+    if (op === "put") {
+      this.sql.exec(
+        "INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+        key,
+        value,
+      );
+      return Response.json(true);
+    }
+    if (op === "delete") {
+      this.sql.exec("DELETE FROM kv WHERE k = ?", key);
+      return Response.json(true);
+    }
+    if (op === "list") {
+      const rows = [
+        ...this.sql.exec(
+          "SELECT k FROM kv WHERE substr(k, 1, length(?)) = ? ORDER BY k",
+          prefix,
+          prefix,
+        ),
+      ];
+      return Response.json({ keys: rows.map((r) => ({ name: r.k })), list_complete: true });
+    }
+    return new Response("bad op", { status: 400 });
+  }
+}
+
+const stores = new WeakMap();
+function store(env) {
+  let s = stores.get(env);
+  if (!s) {
+    const stub = env.STATE.get(env.STATE.idFromName("global"));
+    const call = async (body) => {
+      const r = await stub.fetch("https://state/", { method: "POST", body: JSON.stringify(body) });
+      if (!r.ok) throw new Error(`state ${body.op} -> ${r.status}`);
+      return r.json();
+    };
+    s = {
+      get: (key, type) => call({ op: "get", key, type }),
+      put: (key, value) => call({ op: "put", key, value }),
+      delete: (key) => call({ op: "delete", key }),
+      list: (opts = {}) => call({ op: "list", prefix: opts.prefix || "" }),
+    };
+    stores.set(env, s);
+  }
+  return s;
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -121,12 +188,12 @@ async function gh(env, path, init = {}) {
 // Settings (KV, per chat)
 // ---------------------------------------------------------------------------
 async function getCfg(env, chatId) {
-  const v = await env.STATE.get(`cfg:${chatId}`, "json");
+  const v = await store(env).get(`cfg:${chatId}`, "json");
   return { ...DEFAULT_CFG, ...(v || {}) };
 }
 
 async function setCfg(env, chatId, cfg) {
-  await env.STATE.put(`cfg:${chatId}`, JSON.stringify(cfg));
+  await store(env).put(`cfg:${chatId}`, JSON.stringify(cfg));
 }
 
 function langLabel(code) {
@@ -242,6 +309,12 @@ async function onCommand(env, chatId, text) {
       await setCfg(env, chatId, cfg);
       return sendSettings(env, chatId, cfg, cfg.fast ? "⚡️ حالت سریع روشن شد" : "🐢 حالت سریع خاموش شد");
     }
+    case "/id":
+      return tg(env, "sendMessage", {
+        chat_id: chatId,
+        text: `🆔 شناسه‌ی چت تو: <code>${esc(chatId)}</code>\nاین را در <code>ALLOWED_CHAT_IDS</code> بگذار تا ربات خصوصی شود.`,
+        parse_mode: "HTML",
+      });
     case "/status":
       return sendStatus(env, chatId);
     case "/cancel":
@@ -267,6 +340,7 @@ function helpText() {
     "/quality 720p|1080p|source",
     "/lang fa-ir|en-us|...",
     "/fast on|off — یک تکه در هر اکانت (سریع‌تر)",
+    "/id — شناسه‌ی چت (برای محدود کردن ربات)",
     "/status — وضعیت ران جاری",
     "/cancel — لغو ران جاری",
     "",
@@ -393,7 +467,7 @@ async function onCallback(cq, env) {
     return sendStatus(env, chatId);
   } else if (data === "rerun") {
     await tg(env, "answerCallbackQuery", { callback_query_id: cq.id });
-    const last = await env.STATE.get(`chat:${chatId}`, "json");
+    const last = await store(env).get(`chat:${chatId}`, "json");
     if (!last?.url) {
       return tg(env, "sendMessage", { chat_id: chatId, text: "لینکی برای اجرای مجدد ذخیره نشده؛ یک لینک بفرست." });
     }
@@ -495,8 +569,8 @@ async function startRun(env, chatId, videoUrl) {
     rec.last_text = text;
   }
 
-  await env.STATE.put(`run:${run.id}`, JSON.stringify(rec));
-  await env.STATE.put(`chat:${chatId}`, JSON.stringify({ run_id: run.id, url: videoUrl }));
+  await store(env).put(`run:${run.id}`, JSON.stringify(rec));
+  await store(env).put(`chat:${chatId}`, JSON.stringify({ run_id: run.id, url: videoUrl }));
 }
 
 async function findNewRun(env, sinceMs) {
@@ -509,8 +583,8 @@ async function findNewRun(env, sinceMs) {
       if (new Date(r.created_at).getTime() < sinceMs - 15000) continue;
       // another chat may have dispatched at the same moment: never steal a
       // run that is already tracked by the bot
-      if (await env.STATE.get(`run:${r.id}`)) continue;
-      const chat = await env.STATE.get(`chat:${r.id}`, "json");
+      if (await store(env).get(`run:${r.id}`)) continue;
+      const chat = await store(env).get(`chat:${r.id}`, "json");
       if (chat) continue;
       return r;
     }
@@ -527,7 +601,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function pollAll(env) {
   let cursor;
   do {
-    const page = await env.STATE.list({ prefix: "run:", cursor });
+    const page = await store(env).list({ prefix: "run:", cursor });
     for (const k of page.keys) {
       try {
         await pollOne(env, k.name);
@@ -540,7 +614,7 @@ async function pollAll(env) {
 }
 
 async function pollOne(env, key) {
-  const rec = await env.STATE.get(key, "json");
+  const rec = await store(env).get(key, "json");
   if (!rec || rec.final_sent) return;
 
   const run = await gh(env, `/repos/${env.GITHUB_REPO}/actions/runs/${rec.run_id}`);
@@ -550,7 +624,7 @@ async function pollOne(env, key) {
     const text = await statusText(env, rec, run, jobs);
     if (text !== rec.last_text) {
       rec.last_text = text;
-      await env.STATE.put(key, JSON.stringify(rec));
+      await store(env).put(key, JSON.stringify(rec));
       if (rec.msg_id) {
         await tg(env, "editMessageText", {
           chat_id: rec.chat_id,
@@ -577,7 +651,7 @@ async function pollOne(env, key) {
     const waited = Date.now() - (rec.completed_seen || 0);
     if (!rec.completed_seen) {
       rec.completed_seen = Date.now();
-      await env.STATE.put(key, JSON.stringify(rec));
+      await store(env).put(key, JSON.stringify(rec));
       return;
     }
     if (waited < 5 * 60 * 1000) return;
@@ -634,10 +708,10 @@ async function pollOne(env, key) {
         text: ok ? "✅ دوبله تمام شد — جزئیات و لینک دانلود در پیام بعدی." : "❌ اجرا ناموفق شد — جزئیات در پیام بعدی.",
       });
     }
-    await env.STATE.delete(key);
-    const chat = await env.STATE.get(`chat:${rec.chat_id}`, "json");
+    await store(env).delete(key);
+    const chat = await store(env).get(`chat:${rec.chat_id}`, "json");
     if (chat && String(chat.run_id) === String(rec.run_id)) {
-      await env.STATE.put(
+      await store(env).put(
         `chat:${rec.chat_id}`,
         JSON.stringify({ ...chat, finished_at: Date.now(), conclusion: run.conclusion }),
       );
@@ -658,7 +732,7 @@ async function maybeSendReview(env, rec, run) {
 
   rec.review_sent = true;
   rec.review_url = status.target_url;
-  await env.STATE.put(`run:${rec.run_id}`, JSON.stringify(rec));
+  await store(env).put(`run:${rec.run_id}`, JSON.stringify(rec));
 
   await tg(env, "sendMessage", {
     chat_id: rec.chat_id,
@@ -737,7 +811,7 @@ async function statusText(env, rec, run, jobsPayload) {
 // /status and /cancel
 // ---------------------------------------------------------------------------
 async function sendStatus(env, chatId) {
-  const chat = await env.STATE.get(`chat:${chatId}`, "json");
+  const chat = await store(env).get(`chat:${chatId}`, "json");
   if (!chat?.run_id) {
     return tg(env, "sendMessage", {
       chat_id: chatId,
@@ -746,7 +820,7 @@ async function sendStatus(env, chatId) {
     });
   }
 
-  const rec = await env.STATE.get(`run:${chat.run_id}`, "json");
+  const rec = await store(env).get(`run:${chat.run_id}`, "json");
   if (!rec) {
     const link = `https://github.com/${env.GITHUB_REPO}/actions/runs/${chat.run_id}`;
     const verdict = chat.conclusion === "success" ? "✅ موفق" : chat.conclusion ? `❌ ${chat.conclusion}` : "";
@@ -771,13 +845,13 @@ async function sendStatus(env, chatId) {
 }
 
 async function cancelRun(env, chatId) {
-  const chat = await env.STATE.get(`chat:${chatId}`, "json");
+  const chat = await store(env).get(`chat:${chatId}`, "json");
   if (!chat?.run_id) {
     return tg(env, "sendMessage", { chat_id: chatId, text: "ران فعالی برای لغو نیست." });
   }
   try {
     await gh(env, `/repos/${env.GITHUB_REPO}/actions/runs/${chat.run_id}/cancel`, { method: "POST" });
-    await env.STATE.delete(`run:${chat.run_id}`);
+    await store(env).delete(`run:${chat.run_id}`);
     return tg(env, "sendMessage", { chat_id: chatId, text: `🛑 درخواست لغو ران <code>${chat.run_id}</code> ثبت شد.`, parse_mode: "HTML" });
   } catch (e) {
     return tg(env, "sendMessage", { chat_id: chatId, text: `❌ لغو ناموفق: <code>${esc(e.message)}</code>`, parse_mode: "HTML" });

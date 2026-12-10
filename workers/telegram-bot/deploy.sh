@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 #
-# One-shot deploy: KV namespace, secrets, worker, Telegram webhook.
+# One-shot deploy: worker, secrets, Telegram webhook.
 #
 # Required env vars:
 #   TELEGRAM_BOT_TOKEN    from @BotFather
 #   GITHUB_TOKEN          classic token with repo + workflow scope
 #
 # Cloudflare auth: either run `npx wrangler login` once, or set
-#   CLOUDFLARE_API_TOKEN  (Workers Scripts:Edit + Workers KV Storage:Edit)
+#   CLOUDFLARE_API_TOKEN  (Workers Scripts:Edit is enough; state is a Durable Object)
 #   CLOUDFLARE_ACCOUNT_ID
 #
 # Optional:
@@ -33,26 +33,9 @@ if [ -n "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
 fi
 W="npx --yes wrangler@4"
 
-echo "==> KV namespace"
-if grep -q "REPLACE_WITH_KV_ID" wrangler.toml; then
-  OUT="$($W kv namespace create STATE 2>&1)"
-  echo "$OUT"
-  ID="$(printf '%s' "$OUT" | grep -oE '"id": *"[a-f0-9]{32}"' | head -1 | grep -oE '[a-f0-9]{32}')"
-  if [ -z "${ID:-}" ]; then
-    echo "could not read the KV id from wrangler output" >&2
-    exit 1
-  fi
-  python3 - "$ID" <<'PY'
-import sys
-p = "wrangler.toml"
-s = open(p).read()
-s = s.replace("REPLACE_WITH_KV_ID", sys.argv[1])
-open(p, "w").write(s)
-PY
-  echo "KV id: $ID"
-else
-  echo "KV already configured in wrangler.toml"
-fi
+echo "==> deploy"
+LOG="$(mktemp)"
+$W deploy 2>&1 | tee "$LOG"
 
 echo "==> secrets"
 WEBHOOK_SECRET="${WEBHOOK_SECRET:-$(openssl rand -hex 24)}"
@@ -60,10 +43,6 @@ printf '%s' "$TELEGRAM_BOT_TOKEN" | $W secret put TELEGRAM_BOT_TOKEN >/dev/null
 printf '%s' "$GITHUB_TOKEN" | $W secret put GITHUB_TOKEN >/dev/null
 printf '%s' "$WEBHOOK_SECRET" | $W secret put WEBHOOK_SECRET >/dev/null
 printf '%s' "${ALLOWED_CHAT_IDS:-}" | $W secret put ALLOWED_CHAT_IDS >/dev/null
-
-echo "==> deploy"
-LOG="$(mktemp)"
-$W deploy 2>&1 | tee "$LOG"
 
 URL="$(sed -e 's/\x1b\[[0-9;]*m//g' "$LOG" | grep -oE 'https://[a-z0-9-]+(\.[a-z0-9-]+)*\.workers\.dev' | head -1)"
 if [ -z "${URL:-}" ]; then
