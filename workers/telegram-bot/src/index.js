@@ -229,7 +229,11 @@ async function gh(env, path, init = {}) {
 // ---------------------------------------------------------------------------
 async function getCfg(env, chatId) {
   const v = await store(env).get(`cfg:${chatId}`, "json");
-  return { ...DEFAULT_CFG, ...(v || {}) };
+  const cfg = { ...DEFAULT_CFG, ...(v || {}) };
+  // "demucs" is the name the bot stored before the engine existed; it now
+  // means "auto" (best installed engine, i.e. MDX-Net).
+  if (cfg.background === "demucs") cfg.background = "auto";
+  return cfg;
 }
 
 async function setCfg(env, chatId, cfg) {
@@ -696,6 +700,15 @@ function menu(cfg) {
   };
 }
 
+const BG_LABEL = {
+  auto: "خودکار (MDX-Net)",
+  mdx: "MDX-Net",
+  dbs: "DBS-TIGER (دقیق‌تر، کندتر)",
+  roformer: "BS-RoFormer",
+  source: "صدای اصلی (بدون جداسازی)",
+  none: "بدون پس‌زمینه",
+};
+
 function settingsText(cfg) {
   return [
     "<b>⚙️ تنظیمات دوبله</b>",
@@ -704,7 +717,7 @@ function settingsText(cfg) {
     `زبان مقصد: <b>${esc(langLabel(cfg.target_lang))}</b> (${esc(cfg.target_lang)}) · مبدأ: <b>${esc(cfg.source_lang)}</b>`,
     `هم‌زمانی: <b>${cfg.fast ? "⚡️ ۸ رانر" : "🐢 ۳ رانر"}</b> · هر اکانت: <b>تا ۲ دقیقه (۲–۳ تکه)</b>`,
     `پرامپت: <b>${cfg.no_prompt ? "خاموش" : cfg.prompt ? "سفارشی" : "پیش‌فرض فارسی"}</b>`,
-    `پس‌زمینه: <b>${esc(cfg.background)}</b> · بازبینی: <b>روشن</b>`,
+    `پس‌زمینه: <b>${esc(BG_LABEL[cfg.background] || cfg.background)}</b> · بازبینی: <b>روشن</b>`,
     "",
     "لینک ویدیو را بفرست تا شروع شود.",
   ].join("\n");

@@ -101,7 +101,6 @@ def extract_audio(video: str, wav: str, start: float = 0.0, duration: Optional[f
 #   roformer BS-RoFormer through audio-separator (best for music, slower)
 #   demucs   htdemucs two stems (last resort)
 # `auto` takes the first one that is actually installed.
-BG_ENGINE = (os.environ.get("BG_ENGINE") or "auto").lower()
 # Order = preference for `auto`. MDX-Net measured ~1.8x realtime on CPU while
 # DBS-TIGER runs ~0.1x (10x the audio length) - same idea, 17x the cost.
 BG_ENGINES = ("mdx", "dbs", "roformer", "demucs")
@@ -124,20 +123,27 @@ def engine_available(name: str) -> bool:
     return False
 
 def pick_engine(wanted: str = "") -> str:
-    """Resolve the engine: an explicit request first, then auto by availability."""
-    for name in (wanted, BG_ENGINE):
-        name = (name or "").lower()
-        if name in BG_ENGINES and engine_available(name):
-            return name
-        if name in BG_ENGINES:
-            log(f"  [bg] {name} is not installed")
+    """
+    Resolve the engine. `auto` (and the legacy value `demucs`, which the bot
+    stored before the engine existed) means "best one installed", in the order
+    of BG_ENGINES. An explicit engine is honoured when it is installed.
+    """
+    wanted = (wanted or "").lower()
+    if wanted in ("", "auto", "demucs"):
+        wanted = ""
+    if wanted and wanted not in BG_ENGINES:
+        log(f"  [bg] unknown engine {wanted!r}, falling back to auto")
+        wanted = ""
+    if wanted:
+        if engine_available(wanted):
+            return wanted
+        log(f"  [bg] {wanted} is not installed, falling back to auto")
     for name in BG_ENGINES:
         if engine_available(name):
             return name
     raise RuntimeError(
-        "no background separation engine is installed (need dbs, "
-        "audio-separator or demucs) - refusing to fall back to the original "
-        "voice track")
+        "no background separation engine is installed (need audio-separator, "
+        "dbs or demucs) - refusing to fall back to the original voice track")
 
 def separate_background(wav: str, outdir: str, wanted: str = "") -> str:
     """
