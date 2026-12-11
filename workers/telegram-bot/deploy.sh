@@ -43,6 +43,9 @@ printf '%s' "$TELEGRAM_BOT_TOKEN" | $W secret put TELEGRAM_BOT_TOKEN >/dev/null
 printf '%s' "$GITHUB_TOKEN" | $W secret put GITHUB_TOKEN >/dev/null
 printf '%s' "$WEBHOOK_SECRET" | $W secret put WEBHOOK_SECRET >/dev/null
 printf '%s' "${ALLOWED_CHAT_IDS:-}" | $W secret put ALLOWED_CHAT_IDS >/dev/null
+if [ -n "${AWMVPN_TOKEN:-}" ]; then
+  printf '%s' "$AWMVPN_TOKEN" | $W secret put AWMVPN_TOKEN >/dev/null
+fi
 
 URL="$(sed -e 's/\x1b\[[0-9;]*m//g' "$LOG" | grep -oE 'https://[a-z0-9-]+(\.[a-z0-9-]+)*\.workers\.dev' | head -1)"
 if [ -z "${URL:-}" ]; then

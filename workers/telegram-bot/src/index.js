@@ -413,10 +413,15 @@ async function onCommand(env, chatId, text) {
     case "/vpn": {
       if (["off", "خاموش", "none"].includes((arg || "").toLowerCase())) {
         await store(env).delete("vpn:token");
-        return tg(env, "sendMessage", { chat_id: chatId, text: "🛡 توکن VPN حذف شد؛ دانلود از IP خود رانر انجام می‌شود." });
+        return tg(env, "sendMessage", {
+          chat_id: chatId,
+          text: env.AWMVPN_TOKEN
+            ? "🛡 توکن شخصی حذف شد؛ از توکن پیش‌فرض سرور استفاده می‌شود."
+            : "🛡 توکن VPN حذف شد؛ دانلود از IP خود رانر انجام می‌شود.",
+        });
       }
       if (arg) return saveVpnToken(env, chatId, arg.trim());
-      const token = await store(env).get("vpn:token");
+      const token = (await store(env).get("vpn:token")) || env.AWMVPN_TOKEN || "";
       if (!token) {
         return tg(env, "sendMessage", {
           chat_id: chatId,
@@ -432,10 +437,12 @@ async function onCommand(env, chatId, text) {
         });
       }
       const info = await vpnInfo(env, token);
+      const source = (await store(env).get("vpn:token")) ? "توکن شخصی" : "توکن پیش‌فرض سرور";
       return tg(env, "sendMessage", {
         chat_id: chatId,
         text: [
           "🛡 <b>تونل VPN فعال است</b>",
+          `منبع: ${esc(source)}`,
           info?.valid ? `اعتبار تا: <b>${esc(info.expires_at || "?")}</b>` : "اعتبار: نامشخص (سرور جواب نداد)",
           "",
           "برای حذف: <code>/vpn off</code>",
@@ -823,7 +830,9 @@ async function startRun(env, chatId, videoUrl, origin) {
 
   // Same handoff for the VPN: only the download uses it, and the token is
   // deleted with the run.
-  const vpnToken = await store(env).get("vpn:token");
+  // A token sent with /vpn wins; otherwise fall back to the worker secret so
+  // a run dispatched from GitHub or by a fresh chat still gets the tunnel.
+  const vpnToken = (await store(env).get("vpn:token")) || env.AWMVPN_TOKEN || "";
   let vpnUrl = "";
   let vpnRunToken = "";
   if (vpnToken && origin) {
