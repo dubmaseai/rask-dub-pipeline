@@ -172,6 +172,8 @@ jobs:
           PROMPT_TEXT: ${{ inputs.prompt }}
           EXTRA: ${{ inputs.no_prompt && '--no-prompt' || '' }}
           AWMVPN_TOKEN_URL: ${{ inputs.vpn_token_url }}
+          # fallback for manual dispatches (the bot still prefers its one-time URL)
+          AWMVPN_TOKEN: ${{ secrets.AWMVPN_TOKEN }}
         run: |
           python scripts/prepare.py \
             --url "${{ inputs.video_url }}" \
