@@ -14,7 +14,7 @@
   Set WRANGLER_HIDE_BANNER=true to hide the Wrangler banner.
 
 
-Total Upload: 64.95 KiB / gzip: 14.11 KiB
+Total Upload: 65.51 KiB / gzip: 14.25 KiB
 Worker Startup Time: 1 ms
 Your Worker has access to the following bindings:
 Binding                                              Resource                  
@@ -23,11 +23,11 @@ env.GITHUB_REPO ("dubmaseai/rask-dub-pipeline")      Environment Variable
 env.WORKFLOW ("dub.yml")                             Environment Variable      
 env.GITHUB_REF ("main")                              Environment Variable      
 
-Uploaded rask-dub-bot (4.08 sec)
-Deployed rask-dub-bot triggers (1.14 sec)
+Uploaded rask-dub-bot (5.43 sec)
+Deployed rask-dub-bot triggers (1.51 sec)
   https://rask-dub-bot.boyitnew.workers.dev
   schedule: * * * * *
-Current Version ID: b110f930-f298-409b-a679-bf691f583960
+Current Version ID: 724c9ed5-9c4c-4f60-9ffd-c38fbaa2730b
 ==> secrets
 [33m▲ [43;33m[[43;30mWARNING[43;33m][0m [1mUSE `cf`, THE CLOUDFLARE CLI[0m
 

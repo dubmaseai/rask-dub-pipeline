@@ -209,7 +209,8 @@ function makeRun(id, over = {}) {
   const dispatch = ghCalls.find((c) => c.method === "POST" && c.path.endsWith("/dispatches"));
   check("dispatched the workflow", !!dispatch);
   check("video_url forwarded", dispatch?.body.inputs.video_url === "https://example.com/video.mp4");
-  check("fast mode = one chunk per account", dispatch?.body.inputs.chunks_per_account === "1");
+  check("up to 3 chunks per account", dispatch?.body.inputs.chunks_per_account === "3");
+  check("2-minute budget per account", dispatch?.body.inputs.chunk_budget === "120");
   check("fast mode = 8 runners", dispatch?.body.inputs.max_parallel === "8");
   check("built-in prompt left empty (default comes from the repo)", dispatch?.body.inputs.prompt === "");
   check("review is on", dispatch?.body.inputs.review === "true");

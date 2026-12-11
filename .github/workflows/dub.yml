@@ -65,14 +65,14 @@ on:
         default: 57.5
         type: number
       chunks_per_account:
-        description: "Chunks per free account (1 = fastest, more accounts) | تعداد تکه در هر اکانت"
+        description: "Max chunks packed into one account (2-3 fills the 2-minute budget) | حداکثر تکه در هر اکانت"
         required: false
         default: 3
         type: number
       chunk_budget:
-        description: "Seconds of dubbing per account (free tier is 180s) | ثانیه‌ی دوبله در هر اکانت"
+        description: "Seconds of dubbing per account (free tier is 180s, 120 is safe) | ثانیه‌ی دوبله در هر اکانت"
         required: false
-        default: 165
+        default: 120
         type: number
       prompt:
         description: "Extra dubbing instruction (empty = built-in Persian prompt) | پرامپت"

@@ -106,7 +106,7 @@ def download(url: str, dest: str, quality: str, proxy: str | None = None) -> Non
                 f.write(c)
 
 
-def group_chunks(chunks, budget=165.0, max_chunks=3):
+def group_chunks(chunks, budget=120.0, max_chunks=3):
     groups = []
     cur = {"index": 0, "chunks": [], "total_seconds": 0.0}
     for c in chunks:
@@ -132,7 +132,7 @@ def main():
     ap.add_argument("--dst-lang", default="fa-ir")
     ap.add_argument("--max-len", type=float, default=57.5)
     ap.add_argument("--min-len", type=float, default=12.0)
-    ap.add_argument("--budget", type=float, default=165.0,
+    ap.add_argument("--budget", type=float, default=120.0,
                     help="seconds of dubbing per account (free tier is 180s)")
     ap.add_argument("--max-chunks-per-account", type=int, default=3)
     ap.add_argument("--prompt", default="",
