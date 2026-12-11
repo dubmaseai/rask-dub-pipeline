@@ -35,7 +35,7 @@ from typing import Callable, Optional
 
 SR = 44100
 # bump when the mix graph changes so cached previews are rebuilt
-MIX_VERSION = 3
+MIX_VERSION = 4
 
 
 def log(*a):
@@ -145,16 +145,13 @@ def background_bed(work: str, source: str, start: float, duration: float,
 # mixing
 # ---------------------------------------------------------------------------
 def build_mix(background: str, segments: list[dict], total: float, out: str,
-              bg_gain: float = 0.85, normalize: bool = True,
-              bg_level: bool = False, bg_target_db: float = -22.0) -> str:
+              bg_gain: float = 1.0, normalize: bool = True) -> str:
     """
     segments: [{audio, start (seconds, absolute in the mix), tempo}]
 
-    `bg_level` applies a single *static* gain to the isolated bed, measured
-    once with volumedetect. Demucs does not preserve the absolute gain (the
-    `no_vocals` stem comes out 6-12 dB quieter), but a dynamic loudnorm there
-    pumps the music and amplifies Demucs' vocal residue, so only the offset is
-    corrected - and the boost is capped.
+    The two stems keep their own levels: the bed is not boosted or normalised.
+    That is the whole point of the separation - the music/sfx stay exactly as
+    loud as they were in the original mix, and only the speaker is replaced.
     """
     cmd = ["ffmpeg", "-y", "-v", "error", "-i", background]
     for s in segments:
@@ -164,12 +161,7 @@ def build_mix(background: str, segments: list[dict], total: float, out: str,
     fmt = f"aformat=sample_fmts=fltp:sample_rates={SR}:channel_layouts=stereo"
     labels = "[b]"
     chain_bg = f"[0:a]{fmt}"
-    if bg_level:
-        mean = measure_mean_db(background)
-        if mean is not None:
-            gain_db = max(0.0, min(bg_target_db - mean, 14.0))
-            chain_bg += f",volume={gain_db:.1f}dB"
-    else:
+    if bg_gain != 1.0:
         chain_bg += f",volume={bg_gain:.2f}"
     chain_bg += "[b]"
     graph.append(chain_bg)
@@ -192,9 +184,9 @@ def build_mix(background: str, segments: list[dict], total: float, out: str,
     tail += ",aresample=48000"
     graph.append(f"{labels}{tail}[out]")
 
+    codec = ["-c:a", "pcm_s16le"] if out.lower().endswith(".wav") else ["-c:a", "aac", "-b:a", "192k"]
     cmd += ["-filter_complex", ";".join(graph), "-map", "[out]",
-            "-ar", "48000", "-c:a", "aac", "-b:a", "192k",
-            "-t", f"{total:.3f}", out]
+            "-ar", "48000"] + codec + ["-t", f"{total:.3f}", out]
     run(cmd)
     return out
 
@@ -248,8 +240,7 @@ def chunk_preview(work: str, chunk: dict, segments: list[dict],
         bg = tmp_bg
 
     # keep the preview short enough for the browser
-    build_mix(bg, rel, min(total, probe_duration(bg) or total), out,
-              bg_level=(used == "demucs"))
+    build_mix(bg, rel, min(total, probe_duration(bg) or total), out)
     return out
 
 
@@ -287,7 +278,7 @@ def render_final(work: str, state: dict, quality: str, out: str,
         bg = tmp
         bg_gain = 0.0
     else:
-        bg_gain = 0.95
+        bg_gain = 1.0
 
     say("چیدن سگمنت‌ها روی خط زمانی مطلق…")
     segs = []
@@ -306,10 +297,9 @@ def render_final(work: str, state: dict, quality: str, out: str,
         raise RuntimeError("no approved segments")
 
     say(f"میکس {len(segs)} سگمنت روی {total:.1f} ثانیه…")
-    audio = os.path.join(work, "review", "final.m4a")
-    tmp_audio = audio[:-4] + ".part.m4a"
-    build_mix(bg, segs, total, tmp_audio, bg_gain=bg_gain,
-              bg_level=(used == "demucs"))
+    audio = os.path.join(work, "review", "final.wav")
+    tmp_audio = audio[:-4] + ".part.wav"
+    build_mix(bg, segs, total, tmp_audio, bg_gain=bg_gain)
     os.replace(tmp_audio, audio)
 
     say("چسباندن صدا به ویدیو و اعمال کیفیت…")
