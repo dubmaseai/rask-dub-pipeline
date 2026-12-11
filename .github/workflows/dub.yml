@@ -257,9 +257,10 @@ jobs:
     timeout-minutes: 90
     strategy:
       fail-fast: false
-      # One job per group, always parallel: the separation is CPU-bound and
-      # ~5x slower than realtime, so a single job for a 46-minute film would
-      # take hours. Chunks are cut at silences, so the pieces join cleanly.
+      # One job per group, always parallel: separation is CPU-bound (MDX-Net
+      # is ~1.8x realtime, DBS-TIGER ~0.1x), so one job for a 46-minute film
+      # would take hours. Chunks are cut at silences, so the pieces join
+      # cleanly and the renderer trims each one to its exact sample count.
       max-parallel: 8
       matrix:
         group: ${{ fromJson(needs.prepare.outputs.groups) }}
