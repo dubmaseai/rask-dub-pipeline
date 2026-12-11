@@ -380,7 +380,7 @@ function makeRun(id, over = {}) {
   check("progress shows finished accounts", edit.includes("1/2"), edit.slice(0, 120));
 
   const milestone = [...tgCalls].reverse().find(
-    (c) => c.api === "sendMessage" && (c.body.text || "").includes("اکانت 1 از 2"),
+    (c) => c.api === "sendMessage" && (c.body.text || "").includes("1 از 2 اکانت با موفقیت"),
   );
   check("account milestone is pushed as a notification", !!milestone, "no milestone message");
 

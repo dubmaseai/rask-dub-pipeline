@@ -1160,12 +1160,24 @@ async function pollOne(env, key) {
 }
 
 async function fetchJobs(env, runId) {
+  // GitHub pages jobs 30 at a time by default; a long video has one job per
+  // ~minute of audio, so 52 groups fit in one page only when we ask for 100.
+  const all = [];
   try {
-    return await gh(env, `/repos/${env.GITHUB_REPO}/actions/runs/${runId}/jobs`);
+    for (let page = 1; page <= 10; page++) {
+      const res = await gh(
+        env,
+        `/repos/${env.GITHUB_REPO}/actions/runs/${runId}/jobs?per_page=100&page=${page}`,
+      );
+      const batch = res.jobs || [];
+      all.push(...batch);
+      if (batch.length < 100) break;
+    }
+    return { jobs: all };
   } catch (e) {
     // GitHub answers 404 on /jobs for a few seconds after the dispatch
     if (!String(e.message).includes("-> 404")) throw e;
-    return { jobs: [] };
+    return { jobs: all };
   }
 }
 
@@ -1294,8 +1306,12 @@ async function reportText(env, rec, run, jobsPayload) {
 
   const accounts = jobs.filter((j) => j.name.startsWith("Account runner"));
   const total = accounts.length;
-  const done = accounts.filter((j) => j.status === "completed").length;
-  const failed = accounts.filter((j) => j.conclusion && j.conclusion !== "success").length;
+  // "completed" includes failures; progress is only the groups that succeeded.
+  const done = accounts.filter((j) => j.conclusion === "success").length;
+  const finished = accounts.filter((j) => j.status === "completed").length;
+  const failed = accounts.filter(
+    (j) => j.conclusion && !["success", "skipped", "neutral"].includes(j.conclusion),
+  ).length;
   const prep = jobs.find((j) => j.name.startsWith("Main runner: download"));
   const review = jobs.find((j) => j.name.startsWith("Review studio"));
   const merge = jobs.find((j) => j.name.startsWith("Main runner: merge"));
@@ -1310,8 +1326,8 @@ async function reportText(env, rec, run, jobsPayload) {
   let stage;
   if (run.status === "queued") stage = "⏳ در صفِ رانر گیت‌هاب";
   else if (!prepDone) stage = "📥 دانلود و برش ویدیو";
-  else if (total === 0 || dubbingActive || done < total)
-    stage = `🎙 دوبله — ${done}/${total || "?"} اکانت${failed ? ` (${failed} ناموفق)` : ""}`;
+  else if (total === 0 || dubbingActive || finished < total)
+    stage = `🎙 دوبله — ${finished}/${total || "?"} اکانت${done !== finished ? ` · ${done} موفق` : ""}${failed ? ` · ${failed} ناموفق` : ""}`;
   else if (reviewActive) stage = "🎧 آماده‌سازی استودیو (Demucs روی رانر)";
   else if (reviewDone || mergeActive) stage = "🧩 ساخت خروجی نهایی";
   else stage = "🔄 در حال اجرا";
@@ -1326,7 +1342,7 @@ async function reportText(env, rec, run, jobsPayload) {
     `<i>${stage}</i>`,
     "",
     `${icon(prepDone, prepActive)} دانلود و برش`,
-    `${icon(total > 0 && done === total, dubbingActive)} دوبله — ${done}/${total || "?"} اکانت`,
+    `${icon(total > 0 && done === total, dubbingActive)} دوبله — ${done}/${total || "?"} موفق${failed ? ` · ${failed} ناموفق` : ""}`,
     `${icon(reviewDone, reviewActive)} استودیوی بازبینی`,
     `${icon(false, mergeActive)} خروجی نهایی و دانلود`,
     "",
@@ -1339,7 +1355,7 @@ async function maybeMilestones(env, rec, run, jobsPayload) {
   const jobs = jobsPayload?.jobs || [];
   const accounts = jobs.filter((j) => j.name.startsWith("Account runner"));
   const total = accounts.length;
-  const done = accounts.filter((j) => j.status === "completed").length;
+  const done = accounts.filter((j) => j.conclusion === "success").length;
   const prep = jobs.find((j) => j.name.startsWith("Main runner: download"));
 
   rec.reported = rec.reported || {};
@@ -1351,7 +1367,7 @@ async function maybeMilestones(env, rec, run, jobsPayload) {
   }
   if (total > 0 && done > (rec.reported.accounts || 0)) {
     rec.reported.accounts = done;
-    lines.push(`✅ اکانت ${done} از ${total} تمام شد.`);
+    lines.push(`✅ ${done} از ${total} اکانت با موفقیت دوبله شد.`);
   }
   if (total > 0 && done === total && !rec.reported.dubbing) {
     rec.reported.dubbing = true;
