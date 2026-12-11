@@ -320,6 +320,7 @@ jobs:
         with:
           name: beds-${{ matrix.group.index }}
           path: work/beds
+          if-no-files-found: warn
           retention-days: 1
 
   review:
@@ -384,6 +385,8 @@ jobs:
           merge-multiple: true
 
       - uses: actions/download-artifact@v4
+        if: ${{ format('{0}', inputs.background) != 'none' && format('{0}', inputs.background) != 'source' }}
+        continue-on-error: true
         with:
           pattern: beds-*
           path: work/beds
