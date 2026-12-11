@@ -199,7 +199,7 @@ def api_preview(index: int):
         raise HTTPException(404, "chunk not found")
     try:
         path = render.chunk_preview(WORK, chunk, chunk["segments"],
-                                    state.get("background_mode", "demucs"))
+                                    state.get("background_mode", "auto"))
     except Exception as e:
         raise HTTPException(500, f"preview failed: {e}")
     return FileResponse(path, media_type="audio/mp4")
@@ -337,7 +337,7 @@ def run_merge(quality: str):
             MERGE["log"].append(msg)
 
         result = render.render_final(WORK, state, quality or state.get("quality", "1080p"),
-                                     out, state.get("background_mode", "demucs"),
+                                     out, state.get("background_mode", "auto"),
                                      progress=progress)
 
         release_url = ""

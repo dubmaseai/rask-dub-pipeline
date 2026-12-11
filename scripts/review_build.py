@@ -108,7 +108,7 @@ def account_pool(work: str, plan: list[dict]) -> dict:
     return pool
 
 
-def build(work: str, bg_mode: str = "demucs", log_fn=print) -> dict:
+def build(work: str, bg_mode: str = "auto", log_fn=print) -> dict:
     plan = collect_plan(work)
     meta = load(os.path.join(work, "meta.json"), {}) or {}
     pool = account_pool(work, plan)
@@ -231,7 +231,8 @@ def build(work: str, bg_mode: str = "demucs", log_fn=print) -> dict:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--workdir", default="work")
-    ap.add_argument("--background", default="demucs", choices=["demucs", "source", "none"])
+    ap.add_argument("--background", default="auto",
+                    choices=["auto", "dbs", "roformer", "mdx", "demucs", "source", "none"])
     a = ap.parse_args()
     build(a.workdir, a.background)
 

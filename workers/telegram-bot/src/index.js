@@ -36,7 +36,7 @@ const DEFAULT_CFG = {
   fast: true,              // one chunk per account -> all chunks in parallel
   prompt: "",              // empty = built-in Persian prompt from the repo
   no_prompt: false,
-  background: "demucs",
+  background: "auto",
 };
 
 /**
@@ -863,7 +863,7 @@ async function startRun(env, chatId, videoUrl, origin) {
     chunk_budget: "120",
     prompt: cfg.prompt || "",
     no_prompt: cfg.no_prompt ? "true" : "false",
-    background: cfg.background || "demucs",
+    background: cfg.background || "auto",
     cookies_url: cookiesUrl,
     vpn_token_url: vpnUrl,
   };

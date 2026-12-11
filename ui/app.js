@@ -213,7 +213,7 @@ $("#dock-play").addEventListener("click", () => {
 
 /* --------------------------------------------------------------- rendering */
 function bgLabel(mode) {
-  return { demucs: "تفکیک‌شده از اصل", source: "صدای اصلی (بدون تفکیک)", none: "بدون پس‌زمینه" }[mode] || mode || "—";
+  return { auto: "تفکیک‌شده از اصل (بهترین موتور)", dbs: "DBS-TIGER (دیالوگ/موسیقی/افکت)", roformer: "BS-RoFormer", demucs: "Demucs", source: "صدای اصلی (بدون تفکیک)", none: "بدون پس‌زمینه" }[mode] || mode || "—";
 }
 
 function renderStats() {

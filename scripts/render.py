@@ -9,11 +9,12 @@ segment. The rendered video cannot be re-cut for text edits, and its background
 is glued to the (old) translated voice. So for the final film we rebuild the
 sound track from scratch:
 
-    final audio  =  background stem of the ORIGINAL video  (Demucs)
+    final audio  =  background stem of the ORIGINAL video  (DBS-TIGER)
                   + every approved segment audio, placed at its absolute time
 
 That single choice solves three problems at once:
 
+* the original speaker is gone, music/effects stay untouched
 * background stays continuous across the whole film (no jump at chunk seams)
 * merge order stops mattering: every segment carries an absolute timestamp,
   so chunks can be dubbed in any order / in parallel / re-run individually
@@ -29,13 +30,15 @@ import hashlib
 import json
 import os
 import re
+import importlib.util
 import shutil
 import subprocess
+import sys
 from typing import Callable, Optional
 
 SR = 44100
 # bump when the mix graph changes so cached previews are rebuilt
-MIX_VERSION = 4
+MIX_VERSION = 5
 
 
 def log(*a):
@@ -92,54 +95,153 @@ def extract_audio(video: str, wav: str, start: float = 0.0, duration: Optional[f
     return wav
 
 
-def demucs_available() -> bool:
-    return shutil.which("demucs") is not None
+# Engine used to pull the speaker out of the original soundtrack:
+#   mdx      MDX-Net (default: fast on CPU, trained for instrumental)
+#   dbs      DBS-TIGER-DnR, trained for dialogue vs music+sfx (great, slow)
+#   roformer BS-RoFormer through audio-separator (best for music, slower)
+#   demucs   htdemucs two stems (last resort)
+# `auto` takes the first one that is actually installed.
+BG_ENGINE = (os.environ.get("BG_ENGINE") or "auto").lower()
+# Order = preference for `auto`. MDX-Net measured ~1.8x realtime on CPU while
+# DBS-TIGER runs ~0.1x (10x the audio length) - same idea, 17x the cost.
+BG_ENGINES = ("mdx", "dbs", "roformer", "demucs")
 
+def tool_path(name: str) -> Optional[str]:
+    """shutil.which, plus the bin/ next to the running interpreter (venvs)."""
+    found = shutil.which(name)
+    if found:
+        return found
+    cand = os.path.join(os.path.dirname(sys.executable), name)
+    return cand if os.path.exists(cand) else None
 
-def separate_background(wav: str, outdir: str, model: str = "htdemucs") -> Optional[str]:
-    """Return the 'no_vocals' stem (music + ambience) of `wav`, or None."""
-    if not demucs_available():
-        return None
+def engine_available(name: str) -> bool:
+    if name == "demucs":
+        return tool_path("demucs") is not None
+    if name in ("roformer", "mdx"):
+        return tool_path("audio-separator") is not None
+    if name == "dbs":
+        return importlib.util.find_spec("dbs") is not None
+    return False
+
+def pick_engine(wanted: str = "") -> str:
+    """Resolve the engine: an explicit request first, then auto by availability."""
+    for name in (wanted, BG_ENGINE):
+        name = (name or "").lower()
+        if name in BG_ENGINES and engine_available(name):
+            return name
+        if name in BG_ENGINES:
+            log(f"  [bg] {name} is not installed")
+    for name in BG_ENGINES:
+        if engine_available(name):
+            return name
+    raise RuntimeError(
+        "no background separation engine is installed (need dbs, "
+        "audio-separator or demucs) - refusing to fall back to the original "
+        "voice track")
+
+def separate_background(wav: str, outdir: str, wanted: str = "") -> str:
+    """
+    Return the music+effects stem of `wav` (speaker removed).
+
+    The bed is never normalised or boosted: it keeps the level it had in the
+    original mix. A failure is fatal - silently mixing the original voice back
+    in is exactly what made the output unusable before.
+    """
+    engine = pick_engine(wanted)
     base = os.path.splitext(os.path.basename(wav))[0]
-    target = os.path.join(outdir, model, base, "no_vocals.wav")
-    if os.path.exists(target):
+    target = os.path.join(outdir, "beds", base, f"{engine}.wav")
+    if os.path.exists(target) and os.path.getsize(target) > 20000:
+        log(f"  [bg] cached {engine} bed: {os.path.basename(target)}")
         return target
-    os.makedirs(outdir, exist_ok=True)
-    rc = run(["demucs", "--two-stems=vocals", "-n", model, "-j", "2",
-              "--out", outdir, wav], check=False)
-    if rc != 0 or not os.path.exists(target):
-        log("  [bg] demucs failed, falling back")
-        return None
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bg_separate.py")
+    log(f"  [bg] separating the speaker out with {engine} ...")
+    run([sys.executable, helper, "--engine", engine,
+         "--input", wav, "--output", target])
+    if not os.path.exists(target) or os.path.getsize(target) < 20000:
+        raise RuntimeError(f"{engine} produced an empty background bed")
     return target
 
+def assembled_bed(work: str, state: dict) -> Optional[str]:
+    """
+    Join the per-chunk beds produced by the parallel `sep` jobs into one
+    film-long track. Each piece is trimmed/padded to its exact sample count, so
+    26 chunks cannot drift even by a sample.
+
+    Returns None when any chunk is missing (older runs, local review) - the
+    caller then separates the film itself, which is correct but much slower.
+    """
+    import numpy as np
+    import soundfile as sf
+
+    total = float(state["source"]["duration"] or 0.0)
+    if total <= 0:
+        return None
+    pieces = []
+    for chunk in state["chunks"]:
+        name = f"bed_{int(chunk['index']):03d}.wav"
+        p = next((os.path.join(work, d, name) for d in ("beds", "dubbed")
+                  if os.path.exists(os.path.join(work, d, name))), "")
+        if not p or os.path.getsize(p) < 20000:
+            log(f"  [bg] no per-chunk bed ({name}); separating the whole film "
+                f"instead - this is much slower")
+            return None
+        pieces.append((chunk, p))
+    if not pieces:
+        return None
+
+    out = os.path.join(work, "review", "bg", "full_bed.wav")
+    if os.path.exists(out) and os.path.getsize(out) > 20000:
+        return out
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+
+    n_total = int(round(total * SR))
+    bed = np.zeros((n_total, 2), dtype=np.float32)
+    for chunk, path in pieces:
+        data, sr = sf.read(path, dtype="float32", always_2d=True)
+        if sr != SR:
+            raise RuntimeError(f"{path}: expected {SR} Hz, found {sr}")
+        if data.shape[1] == 1:
+            data = np.repeat(data, 2, axis=1)
+        start = int(round(float(chunk["start"]) * SR))
+        need = int(round((float(chunk["end"]) - float(chunk["start"])) * SR))
+        piece = data[:need, :2]
+        if len(piece) < need:
+            piece = np.pad(piece, ((0, need - len(piece)), (0, 0)))
+        limit = min(need, n_total - start)
+        if limit <= 0:
+            continue
+        bed[start:start + limit] = piece[:limit]
+
+    sf.write(out, bed, SR, subtype="FLOAT")
+    log(f"  [bg] joined {len(pieces)} chunk beds -> {os.path.basename(out)} "
+        f"({total:.1f}s)")
+    return out
 
 def background_bed(work: str, source: str, start: float, duration: float,
-                   key: str, mode: str = "demucs") -> tuple[str, str]:
+                   key: str, mode: str = "auto") -> tuple[str, str]:
     """
-    Returns (path, mode_used). mode: demucs | source | none
-    `source` keeps the original speech under the dub at low volume (last resort),
-    `none` produces silence.
+    Returns (path, engine_used).
+
+    mode: auto | dbs | roformer | demucs | source | none
+    `source` keeps the original voice under the dub (opt-in only, for
+    comparison) and `none` produces silence.
     """
     bgdir = os.path.join(work, "review", "bg")
     os.makedirs(bgdir, exist_ok=True)
     if mode == "none":
         return "", "none"
 
-    if mode in ("demucs", "source"):
-        cache = os.path.join(bgdir, f"{key}_novocals.wav")
-        if os.path.exists(cache):
-            return cache, "demucs"
-        wav = os.path.join(bgdir, f"{key}.wav")
-        if not os.path.exists(wav):
-            extract_audio(source, wav, start, duration)
-        stem = separate_background(wav, bgdir)
-        if stem:
-            return stem, "demucs"
-        if mode == "demucs":
-            return wav, "source"
-        return wav, "source"
-    return "", "none"
+    wav = os.path.join(bgdir, f"{key}.wav")
+    if not os.path.exists(wav):
+        extract_audio(source, wav, start, duration)
 
+    if mode == "source":
+        return wav, "source"
+
+    wanted = "" if mode in ("", "auto", "demucs") else mode
+    bed = separate_background(wav, bgdir, wanted)
+    return bed, os.path.splitext(os.path.basename(bed))[0]
 
 # ---------------------------------------------------------------------------
 # mixing
@@ -202,7 +304,7 @@ def build_silence(total: float, out: str) -> str:
 # chunk preview (what the reviewer listens to before approving)
 # ---------------------------------------------------------------------------
 def chunk_preview(work: str, chunk: dict, segments: list[dict],
-                  mode: str = "demucs") -> str:
+                  mode: str = "auto") -> str:
     """
     Build (and cache) a preview mix for one chunk: original background +
     the current audio of every segment of that chunk.
@@ -219,8 +321,14 @@ def chunk_preview(work: str, chunk: dict, segments: list[dict],
         return out
 
     source = os.path.join(work, "source.mp4")
-    bg, used = background_bed(work, source, chunk["start"], total,
-                              f"chunk_{chunk['index']:03d}", mode)
+    name = f"bed_{int(chunk['index']):03d}.wav"
+    prec = next((os.path.join(work, d, name) for d in ("beds", "dubbed")
+                 if os.path.exists(os.path.join(work, d, name))), "")
+    if prec and os.path.getsize(prec) > 20000:
+        bg, used = prec, "precomputed"
+    else:
+        bg, used = background_bed(work, source, chunk["start"], total,
+                                  f"chunk_{chunk['index']:03d}", mode)
 
     rel = []
     for s in segments:
@@ -252,7 +360,7 @@ QUALITY_HEIGHTS = {"source": None, "2160p": 2160, "1440p": 1440,
 
 
 def render_final(work: str, state: dict, quality: str, out: str,
-                 mode: str = "demucs",
+                 mode: str = "auto",
                  progress: Optional[Callable[[str], None]] = None) -> dict:
     """
     state['chunks'][i]['segments'][j] with fields:
@@ -264,9 +372,13 @@ def render_final(work: str, state: dict, quality: str, out: str,
     total = float(state["source"]["duration"])
 
     say("ساخت بستر پس‌زمینه (بدون گفتار) از ویدیوی اصلی…")
-    bg, used = background_bed(work, source, 0.0, total, "full", mode)
+    bed = assembled_bed(work, state)
+    if bed:
+        bg, used = bed, "precomputed"
+    else:
+        bg, used = background_bed(work, source, 0.0, total, "full", mode)
     if used == "source":
-        say("⚠️ Demucs نصب نیست؛ از صدای اصلی با ولوم کم به‌عنوان بستر استفاده می‌شود.")
+        say("⚠️ حالت «صدای اصلی» انتخاب شده؛ گوینده‌ی اصلی زیر دوبله شنیده می‌شود.")
         bg_gain = 0.25
     elif used == "none":
         say("⚠️ حالت بدون پس‌زمینه انتخاب شده است.")
@@ -277,7 +389,11 @@ def render_final(work: str, state: dict, quality: str, out: str,
                  f"anullsrc=r={SR}:cl=stereo", "-t", f"{total:.3f}", tmp])
         bg = tmp
         bg_gain = 0.0
+    elif used == "precomputed":
+        say("بستر از تکه‌های جدا‌شده‌ی همان چانک‌ها ساخته شد (بدون تغییر سطح).")
+        bg_gain = 1.0
     else:
+        say(f"بستر با موتور {used} جدا شد (بدون تغییر سطح).")
         bg_gain = 1.0
 
     say("چیدن سگمنت‌ها روی خط زمانی مطلق…")

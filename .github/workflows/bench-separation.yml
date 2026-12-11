@@ -1,0 +1,70 @@
+name: bench-separation
+
+# Measures how fast each background separation engine really is on a stock
+# GitHub runner (4 vCPU, no GPU). Run it once before choosing an engine; it
+# does not touch Rask, git or any artifact.
+on:
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Clip length to measure (s)"
+        required: false
+        default: "30"
+        type: string
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache the engines + models
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.cache/huggingface
+            ~/.cache/torch
+          key: bg-sep-all-v1
+
+      - name: Install the engines
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y ffmpeg
+          fi
+          pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
+          pip install --quiet einops "huggingface_hub>=0.23" safetensors \
+            rotary-embedding-torch soundfile
+          pip install --quiet "git+https://github.com/JusperLee/Dynamic-Band-Splitting@ff526463a58ee0278e7bd05c4b8bce112b743e34"
+          pip install --quiet "audio-separator[cpu]" audioread
+          pip install --quiet demucs
+
+      - name: Build a stereo clip from the test video
+        run: |
+          ffmpeg -y -v error -i testdata/test_speech_75s.mp4 -vn -ac 2 -ar 44100 \
+            -t ${{ inputs.seconds }} /tmp/clip.wav
+          ffprobe -v error -show_entries format=duration -of csv=p=0 /tmp/clip.wav
+
+      - name: Measure dbs (DBS-TIGER-DnR)
+        continue-on-error: true
+        run: python scripts/bench_separate.py --input /tmp/clip.wav --engine dbs
+
+      - name: Measure mdx (MDX-Net)
+        continue-on-error: true
+        run: python scripts/bench_separate.py --input /tmp/clip.wav --engine mdx
+
+      - name: Measure roformer (BS-RoFormer)
+        continue-on-error: true
+        run: python scripts/bench_separate.py --input /tmp/clip.wav --engine roformer
+
+      - name: Measure demucs (htdemucs)
+        continue-on-error: true
+        run: python scripts/bench_separate.py --input /tmp/clip.wav --engine demucs
+
+      - name: Summary
+        run: echo "Compare the RESULT lines above; pick the engine with the best quality/speed trade-off."

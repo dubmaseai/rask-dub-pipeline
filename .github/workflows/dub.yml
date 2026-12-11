@@ -85,11 +85,11 @@ on:
         default: false
         type: boolean
       background:
-        description: "Background source | منبع پس‌زمینه"
+        description: "Background source | منبع پس‌زمینه (auto = بهترین موتور نصب‌شده)"
         required: false
-        default: demucs
+        default: auto
         type: choice
-        options: [demucs, source, none]
+        options: [auto, dbs, roformer, mdx, demucs, source, none]
       cookies_url:
         description: "One-time URL with YouTube cookies, set by the bot | کوکی موقت ربات"
         required: false
@@ -249,6 +249,78 @@ jobs:
           path: work/dubbed
           retention-days: 1
 
+  sep:
+    name: "Separate background ${{ matrix.group.index }}"
+    needs: prepare
+    if: ${{ format('{0}', inputs.stop_after_prepare) != 'true' && format('{0}', inputs.background) != 'none' && format('{0}', inputs.background) != 'source' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      # One job per group, always parallel: the separation is CPU-bound and
+      # ~5x slower than realtime, so a single job for a 46-minute film would
+      # take hours. Chunks are cut at silences, so the pieces join cleanly.
+      max-parallel: 8
+      matrix:
+        group: ${{ fromJson(needs.prepare.outputs.groups) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install ffmpeg
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update || sudo apt-get update
+            sudo apt-get install -y ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          fi
+          ffmpeg -version | head -1
+
+      - name: Cache the engines + models
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.cache/huggingface
+            ~/.cache/audio-separator-models
+            ~/.cache/torch
+          key: bg-sep-v2
+
+      - name: Install the separation engines
+        timeout-minutes: 30
+        run: |
+          pip install --quiet "audio-separator[cpu]" audioread soundfile
+          pip install --quiet demucs
+
+      - name: Install DBS-TIGER (only when selected)
+        if: ${{ inputs.background == 'dbs' }}
+        timeout-minutes: 30
+        run: |
+          pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
+          pip install --quiet einops "huggingface_hub>=0.23" safetensors \
+            rotary-embedding-torch
+          pip install --quiet "git+https://github.com/JusperLee/Dynamic-Band-Splitting@ff526463a58ee0278e7bd05c4b8bce112b743e34"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: source
+          path: work
+
+      - name: Separate the speaker out
+        env:
+          BG_ENGINE: ${{ inputs.background }}
+        run: |
+          python scripts/separate_group.py --workdir work \
+            --group ${{ matrix.group.index }} --outdir work/beds
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: beds-${{ matrix.group.index }}
+          path: work/beds
+          retention-days: 1
+
   review:
     name: "Review studio: listen, edit, re-voice, merge"
     needs: [prepare, dub]
@@ -273,10 +345,24 @@ jobs:
           python -m pip install --quiet --upgrade pip
           pip install --quiet -r requirements.txt
 
-      - name: Install Demucs (background separation)
-        continue-on-error: true
-        timeout-minutes: 25
-        run: pip install --quiet demucs
+      - name: Cache the separation engines + models
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.cache/huggingface
+            ~/.cache/audio-separator-models
+            ~/.cache/torch
+          key: bg-sep-v2
+
+      - name: Install the separation engines
+        timeout-minutes: 40
+        run: |
+          pip install --quiet "audio-separator[cpu]" audioread soundfile
+          pip install --quiet demucs
+          pip install --quiet einops "huggingface_hub>=0.23" safetensors \
+            rotary-embedding-torch
+          pip install --quiet "git+https://github.com/JusperLee/Dynamic-Band-Splitting@ff526463a58ee0278e7bd05c4b8bce112b743e34"
 
       - name: Install cloudflared
         run: |
@@ -294,6 +380,12 @@ jobs:
         with:
           pattern: dubbed-*
           path: work/dubbed
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: beds-*
+          path: work/beds
           merge-multiple: true
 
       - name: Build review state (segment audio + transcripts)

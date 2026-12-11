@@ -42,13 +42,16 @@ workflow_dispatch (لینک + زبان + کیفیت)
 └──────────────┬──────────────┘
                │ artifact: source (chunks + manifest)
                ▼
-┌─────────────────────────────┐
-│ Account runner 0            │  اکانت/توکن مخصوص خودش
-│ Account runner 1            │  هر کدام ۲–۳ تکه (~۲ دقیقه) دوبله می‌کند
-│ Account runner N            │  → artifact: dubbed-N
-└──────────────┬──────────────┘
-               │ artifacts: dubbed-*
-               ▼
+┌─────────────────────────────┐     ┌──────────────────────────────┐
+│ Account runner 0            │     │ Sep runner 0   (موازی، همیشه)│
+│ Account runner 1            │     │ Sep runner 1                 │
+│ Account runner N            │     │ Sep runner N                 │
+│ ۲–۳ تکه دوبله می‌کند        │     │ گوینده را از بستر جدا می‌کند │
+│ → artifact: dubbed-N        │     │ → artifact: beds-N           │
+└──────────────┬──────────────┘     └──────────────┬───────────────┘
+               │ artifacts: dubbed-*                │ beds-*
+               └───────────────┬───────────────────┘
+                               ▼
 ┌─────────────────────────────┐
 │ Main runner — review        │  استودیوی وب روی همان رانر
 │                             │  گوش دادن / ویرایش متن / TTS مجدد / تأیید
@@ -57,13 +60,16 @@ workflow_dispatch (لینک + زبان + کیفیت)
                │ دکمه‌ی «مرج و تولید نهایی»
                ▼
 ┌─────────────────────────────┐
-│ Main runner — render        │  پس‌زمینه‌ی Demucs + سگمنت‌های تأییدشده
+│ Main runner — render        │  بستر بدون گوینده (DBS-TIGER) + سگمنت‌ها
 │                             │  → GitHub Release
 └─────────────────────────────┘
 ```
 
 - **Main runner** = جاب `prepare` و `merge`.
 - **رانرهای جدید** = جاب‌های matrix `dub` (هر اکانت یک رانر مستقل).
+- **جاب `sep`** = جداسازی گوینده از بستر، یک جاب برای هر گروه و **همیشه ۸ تا موازی**،
+  چون مدل CPU-bound است (~۴–۵ برابر کندتر از زمان واقعی). خروجی: `beds-<group>`.
+  استودیو و رندر نهایی همان فایل‌ها را برمی‌دارند، پس پیش‌نمایش با خروجی نهایی مو‌به‌مو یکی است.
 - **پاس دادن نتیجه** = artifactهای GitHub Actions.
 - با `parallel=false` رانرها **دونه‌دونه** اجرا می‌شوند؛ با `parallel=true` همزمان (پیش‌فرض، سریع‌تر).
 
@@ -89,7 +95,7 @@ workflow_dispatch (لینک + زبان + کیفیت)
 | `chunk_budget` | ثانیه‌ی دوبله در هر اکانت (سهمیه‌ی رایگان = ۱۸۰) | `165` |
 | `prompt` | پرامپت اضافه/جایگزین Rask (لحن، تلفظ اسم‌ها و…)، خالی = پرامپت پیش‌فرض پایین | خالی |
 | `no_prompt` | ارسال نکردن هیچ پرامپتی (نادیده‌گرفتن پیش‌فرض) | `false` |
-| `background` | منبع پس‌زمینه: `demucs` / `source` / `none` | `demucs` |
+| `background` | موتور جداسازی پس‌زمینه: `auto` / `dbs` / `roformer` / `demucs` / `source` / `none` | `auto` |
 
 ### پرامپت پیش‌فرض
 
@@ -162,19 +168,31 @@ Rask هر چند وقت یک‌بار وسط کار `502 Bad Gateway` می‌د�
 هر سگمنت با **زمان مطلق** (`chunk.start + segment.start`) ذخیره می‌شود. رندر نهایی:
 
 ```
-صدای فیلم = بستر بدون گفتارِ ویدیوی اصلی (Demucs)
+صدای فیلم = بستر بدون گفتارِ ویدیوی اصلی (DBS-TIGER-DnR)
           + هر سگمنت تأییدشده، دقیقاً روی زمان مطلق خودش
 ```
 
 یعنی تکه‌ها فقط «واحد حمل‌ونقل» هستند: می‌توان به هر ترتیبی، موازی، یا دوباره دوبله کرد.
 پس‌زمینه هم یک‌بار از کل فیلم جدا می‌شود، بنابراین **در محل چسبیدن تکه‌ها پرش صدا ندارد**.
-اگر Demucs نصب نباشد، به `source` (صدای اصلی با ولوم کم) و در نهایت `none` برمی‌گردد.
+اگر هیچ موتوری نصب نباشد، رندر **fail** می‌شود؛ هرگز صدای گوینده‌ی اصلی بی‌صدا برنمی‌گردد.
+موتورها به‌ترتیب اولویت: `mdx` (MDX-Net) → `dbs` (DBS-TIGER-DnR) → `roformer` (BS-RoFormer) → `demucs`.
+
+سرعت اندازه‌گیری‌شده (CPU، بدون GPU):
+
+| موتور | سرعت | کیفیت جداسازی گوینده | مناسب برای |
+|---|---|---|---|
+| `mdx` (پیش‌فرض) | ~۱.۸× زمان واقعی | خوب | حالت عادی |
+| `demucs` | ~۱.۴× زمان واقعی | ضعیف‌تر (نشتی گوینده) | فقط پشتیبان |
+| `roformer` | کند | خوب روی موسیقی | موسیقی |
+| `dbs` | ~۰.۱× زمان واقعی (۱۰ برابر طول صدا) | بهترین (آموزش‌دیده برای دیالوگ) | وقتی کیفیت مطلق مهم است و وقت داری |
+
+`scripts/bench_separate.py` و ورک‌فلو `bench-separation` همین اعداد را روی رانر واقعی می‌سنجند.
 
 ### اجرای محلی
 
 ```bash
 pip install -r requirements.txt
-python scripts/review_build.py --workdir work --background demucs
+python scripts/review_build.py --workdir work --background auto
 python scripts/review_server.py --workdir work --port 8000 --tunnel
 ```
 
@@ -253,7 +271,7 @@ python scripts/review_server.py --workdir work --port 8000 --tunnel
 - لینک‌های presigned خروجی **۱ ساعت** اعتبار دارند؛ اسکریپت بلافاصله دانلود می‌کند.
 - تحویل ایمیل emailnator نامطمئن است؛ اسکریپت چند بار با آدرس جدید تلاش می‌کند.
 - ساخت اکانت از IP رانر گیت‌هاب ممکن است محدود شود؛ در این صورت از `RASK_ACCOUNTS` استفاده کن.
-- **پس‌زمینه**: در حالت review، صدا از صفر بازسازی می‌شود؛ بستر موسیقی/افکت یک‌بار با Demucs از صدای ویدیوی اصلی جدا می‌شود و روی کل فیلم پیوسته می‌ماند. (مسیر قدیمی merge ساده هنوز هست و از پس‌زمینه‌ی هر تکه استفاده می‌کند.)
+- **پس‌زمینه**: در حالت review، صدا از صفر بازسازی می‌شود؛ بستر موسیقی/افکت یک‌بار با DBS-TIGER-DnR (دیالوگ/موسیقی/افکت) از صدای ویدیوی اصلی جدا می‌شود و روی کل فیلم پیوسته می‌ماند. (مسیر قدیمی merge ساده هنوز هست و از پس‌زمینه‌ی هر تکه استفاده می‌کند.)
 - **یوتیوب روی رانر گیت‌هاب معمولاً بلاک می‌شود**: گوگل به IP دیتاسنتر جواب
   `Sign in to confirm you're not a bot` می‌دهد (تست واقعی: همان خطا). راه‌حل‌ها:
   1. Secret به نام `YT_COOKIES_B64` بساز (base64 از `cookies.txt` یک مرورگر لاگین‌شده). ورک‌فلو خودش آن را به `--cookies` می‌دهد.
@@ -294,7 +312,8 @@ scripts/dub_group.py        per-account runner
 scripts/merge.py            concat + quality + loudness (legacy path)
 scripts/review_build.py     transcripts + per-segment audio → review state
 scripts/rask_voice.py       transcript read/patch, preview_voiceover, segment audio
-scripts/render.py           Demucs background + absolute-timeline mix + mux
+scripts/render.py           separated background + absolute-timeline mix + mux
+scripts/bg_separate.py      speaker removal: DBS-TIGER-DnR / BS-RoFormer / Demucs
 scripts/review_server.py    FastAPI review API + tunnel
 ui/                         dependency-free RTL review page
 docs/API.md                 discovered API reference
