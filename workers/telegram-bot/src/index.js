@@ -145,12 +145,12 @@ export default {
       return new Response("ok");
     }
 
-    // One-time cookie handoff: the runner fetches this URL during prepare.
-    if (request.method === "GET" && url.pathname.startsWith("/cookies/")) {
-      const token = url.pathname.slice("/cookies/".length);
-      const rec = /^[a-f0-9]{16,64}$/.test(token)
-        ? await store(env).get(`cookies:tok:${token}`, "json")
-        : null;
+    // One-time secrets handoff: the runner fetches these during prepare.
+    // /cookies/<token> serves a cookies.txt, /vpn/<token> the awmvpn token.
+    if (request.method === "GET" && /^\/(cookies|vpn)\//.test(url.pathname)) {
+      const [, kind, token] = url.pathname.split("/");
+      const key = kind === "vpn" ? `vpn:tok:${token}` : `cookies:tok:${token}`;
+      const rec = /^[a-f0-9]{16,64}$/.test(token) ? await store(env).get(key, "json") : null;
       if (!rec) return new Response("not found", { status: 404 });
       return new Response(rec.text, {
         headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" },
@@ -313,6 +313,8 @@ async function handleUpdate(update, env, origin) {
   }
 
   if (text.startsWith("/")) return onCommand(env, chatId, text);
+  // a token pasted on its own is the VPN subscription
+  if (VPN_TOKEN_RE.test(text.split(/\s+/)[0])) return saveVpnToken(env, chatId, text.split(/\s+/)[0]);
 
   const url = (text.match(/https?:\/\/\S+/) || [])[0];
   if (!url) {
@@ -407,6 +409,39 @@ async function onCommand(env, chatId, text) {
       cfg.fast = arg !== "off" && arg !== "false" && arg !== "0";
       await setCfg(env, chatId, cfg);
       return sendSettings(env, chatId, cfg, cfg.fast ? "⚡️ حالت سریع روشن شد" : "🐢 حالت سریع خاموش شد");
+    }
+    case "/vpn": {
+      if (["off", "خاموش", "none"].includes((arg || "").toLowerCase())) {
+        await store(env).delete("vpn:token");
+        return tg(env, "sendMessage", { chat_id: chatId, text: "🛡 توکن VPN حذف شد؛ دانلود از IP خود رانر انجام می‌شود." });
+      }
+      if (arg) return saveVpnToken(env, chatId, arg.trim());
+      const token = await store(env).get("vpn:token");
+      if (!token) {
+        return tg(env, "sendMessage", {
+          chat_id: chatId,
+          text: [
+            "🛡 توکن VPN ذخیره نشده.",
+            "",
+            "توکن را از @awmvpn_bot بگیر (دستور /token) و همین‌جا بفرست:",
+            "<code>/vpn awm_...</code>",
+            "",
+            "فقط هنگام دانلود ویدیو از تونل استفاده می‌شود.",
+          ].join("\n"),
+          parse_mode: "HTML",
+        });
+      }
+      const info = await vpnInfo(env, token);
+      return tg(env, "sendMessage", {
+        chat_id: chatId,
+        text: [
+          "🛡 <b>تونل VPN فعال است</b>",
+          info?.valid ? `اعتبار تا: <b>${esc(info.expires_at || "?")}</b>` : "اعتبار: نامشخص (سرور جواب نداد)",
+          "",
+          "برای حذف: <code>/vpn off</code>",
+        ].join("\n"),
+        parse_mode: "HTML",
+      });
     }
     case "/cookies": {
       const raw = await store(env).get("cookies:main");
@@ -529,6 +564,59 @@ async function maybeCookieUpload(env, chatId, doc) {
   return true;
 }
 
+const VPN_TOKEN_RE = /^awm_[0-9a-f]{16,}$/i;
+
+async function vpnInfo(env, token) {
+  try {
+    const r = await fetch("https://www.aiwithmase.ir/wp-json/awmvpn/v1/client/check", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json",
+        "user-agent": "awmvpn-client/1.0",
+      },
+      body: JSON.stringify({ token }),
+    });
+    if (!r.ok) return null;
+    return await r.json();
+  } catch (e) {
+    console.error("vpn check failed", e.message);
+    return null;
+  }
+}
+
+async function saveVpnToken(env, chatId, token) {
+  if (!VPN_TOKEN_RE.test(token)) {
+    return tg(env, "sendMessage", {
+      chat_id: chatId,
+      text: "این توکن VPN به‌نظر درست نیست؛ باید با <code>awm_</code> شروع شود.",
+      parse_mode: "HTML",
+    });
+  }
+  const info = await vpnInfo(env, token);
+  if (info && info.valid === false) {
+    return tg(env, "sendMessage", {
+      chat_id: chatId,
+      text: `❌ این توکن کار نمی‌کند (<code>${esc(info.reason || "نامشخص")}</code>). یک توکن تازه از @awmvpn_bot بگیر.`,
+      parse_mode: "HTML",
+    });
+  }
+  await store(env).put("vpn:token", token);
+  await store(env).put("vpn:checked_at", String(Date.now()));
+  return tg(env, "sendMessage", {
+    chat_id: chatId,
+    text: [
+      "🛡 <b>توکن VPN ذخیره شد</b>",
+      info?.expires_at ? `اعتبار تا: <b>${esc(info.expires_at)}</b>` : "",
+      "",
+      "از این به بعد فقط هنگام دانلود ویدیو از این تونل استفاده می‌شود؛ بقیه‌ی مراحل (دوبله، استودیو، مرج) بدون VPN.",
+    ]
+      .filter(Boolean)
+      .join("\n"),
+    parse_mode: "HTML",
+  });
+}
+
 function welcomeText(cfg) {
   return [
     "👋 <b>ربات دوبله‌ی Rask</b>",
@@ -560,6 +648,7 @@ function helpText() {
     "/quality 720p|1080p|source",
     "/lang fa-ir|en-us|...",
     "/fast on|off — یک تکه در هر اکانت (سریع‌تر)",
+    "/vpn — توکن awmvpn، فقط هنگام دانلود — /vpn awm_... یا /vpn off",
     "/cookies — وضعیت کوکی یوتیوب (فایل cookies.txt را بفرست)",
     "/id — شناسه‌ی چت (برای محدود کردن ربات)",
     "/status — وضعیت ران جاری",
@@ -732,6 +821,20 @@ async function startRun(env, chatId, videoUrl, origin) {
     cookiesUrl = `${origin}/cookies/${cookiesToken}`;
   }
 
+  // Same handoff for the VPN: only the download uses it, and the token is
+  // deleted with the run.
+  const vpnToken = await store(env).get("vpn:token");
+  let vpnUrl = "";
+  let vpnRunToken = "";
+  if (vpnToken && origin) {
+    vpnRunToken = randomToken();
+    await store(env).put(
+      `vpn:tok:${vpnRunToken}`,
+      JSON.stringify({ at: Date.now(), text: vpnToken }),
+    );
+    vpnUrl = `${origin}/vpn/${vpnRunToken}`;
+  }
+
   const inputs = {
     video_url: videoUrl,
     target_lang: cfg.target_lang,
@@ -751,15 +854,22 @@ async function startRun(env, chatId, videoUrl, origin) {
     no_prompt: cfg.no_prompt ? "true" : "false",
     background: cfg.background || "demucs",
     cookies_url: cookiesUrl,
+    vpn_token_url: vpnUrl,
   };
 
   // Always answer first: the dispatch + run lookup can take a few seconds and
   // silence is what makes the bot look broken.
   const ack = await tg(env, "sendMessage", {
     chat_id: chatId,
-    text: cookieText
-      ? `⏳ <b>در حال ثبت ران…</b>\n🍪 کوکی یوتیوب پیوست شد (${ageText(cookieAt)}).`
-      : "⏳ <b>در حال ثبت ران…</b>\n<i>درخواست را به گیت‌هاب می‌فرستم.</i>",
+    text: [
+      "⏳ <b>در حال ثبت ران…</b>",
+      cookieText
+        ? `🍪 کوکی یوتیوب پیوست شد (${ageText(cookieAt)}).`
+        : "<i>بدون کوکی یوتیوب.</i>",
+      vpnToken
+        ? "🛡 تونل VPN فقط برای دانلود روشن می‌شود."
+        : "<i>بدون VPN؛ دانلود از IP رانر.</i>",
+    ].join("\n"),
     parse_mode: "HTML",
     disable_web_page_preview: true,
   });
@@ -809,6 +919,7 @@ async function startRun(env, chatId, videoUrl, origin) {
     review_sent: false,
     reported: {},
     cookies_token: cookiesToken,
+    vpn_token: vpnRunToken,
     created_at: Date.now(),
   };
 
@@ -893,13 +1004,15 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function pollAll(env) {
   // a dispatch that never produced a run leaves its one-time token behind
   try {
-    const toks = await store(env).list({ prefix: "cookies:tok:" });
-    for (const k of toks.keys) {
-      const v = await store(env).get(k.name, "json");
-      if (!v || Date.now() - (v.at || 0) > 6 * 3600 * 1000) await store(env).delete(k.name);
+    for (const prefix of ["cookies:tok:", "vpn:tok:"]) {
+      const toks = await store(env).list({ prefix });
+      for (const k of toks.keys) {
+        const v = await store(env).get(k.name, "json");
+        if (!v || Date.now() - (v.at || 0) > 6 * 3600 * 1000) await store(env).delete(k.name);
+      }
     }
   } catch (e) {
-    console.error("cookie sweep failed", e.message);
+    console.error("token sweep failed", e.message);
   }
 
   let cursor;
@@ -1011,6 +1124,7 @@ async function pollOne(env, key) {
     console.error("final send is fatal, dropping", key, sent.description);
     await store(env).delete(key);
     if (rec.cookies_token) await store(env).delete(`cookies:tok:${rec.cookies_token}`);
+    if (rec.vpn_token) await store(env).delete(`vpn:tok:${rec.vpn_token}`);
     return;
   }
 
@@ -1025,6 +1139,7 @@ async function pollOne(env, key) {
     }
     await store(env).delete(key);
     if (rec.cookies_token) await store(env).delete(`cookies:tok:${rec.cookies_token}`);
+    if (rec.vpn_token) await store(env).delete(`vpn:tok:${rec.vpn_token}`);
     const chat = await store(env).get(`chat:${rec.chat_id}`, "json");
     if (chat && String(chat.run_id) === String(rec.run_id)) {
       await store(env).put(
@@ -1061,7 +1176,7 @@ function isFatalTg(res) {
 const FAIL_HINTS = [
   [
     /sign in to confirm you.?re not a bot|cookies are no longer valid|failed to decrypt with dpapi/i,
-    "یوتیوب رانر را به‌عنوان ربات شناخت (کوکی نامعتبر/چرخیده). یک <code>cookies.txt</code> تازه از مرورگر export کن و همین‌جا به‌صورت فایل بفرست؛ ربات خودش به رانر می‌دهد. برای اینکه کوکی زودتر باطل نشود، در همان مرورگر روی youtube.com لاگین نمان (یا از پروفایل جدا استفاده کن).",
+    "یوتیوب رانر را به‌عنوان ربات شناخت. اگر توکن VPN را نداده‌ای، از @awmvpn_bot بگیر و با <code>/vpn awm_...</code> بفرست تا دانلود از تونل رد شود. وگرنه یک <code>cookies.txt</code> تازه export کن و به‌صورت فایل بفرست. (کوکی را در مرورگری که لاگین مانده نگه ندار.)",
   ],
   [
     /private video|video unavailable|removed by the uploader|has been removed/i,

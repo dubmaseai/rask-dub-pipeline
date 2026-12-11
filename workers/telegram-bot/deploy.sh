@@ -66,6 +66,8 @@ curl -sS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/setMyCommand
     {"command":"start","description":"شروع و تنظیمات"},
     {"command":"settings","description":"تنظیمات دوبله"},
     {"command":"prompt","description":"پرامپت سفارشی"},
+    {"command":"vpn","description":"توکن awmvpn برای دانلود"},
+    {"command":"cookies","description":"وضعیت کوکی یوتیوب"},
     {"command":"status","description":"وضعیت ران جاری"},
     {"command":"cancel","description":"لغو ران"},
     {"command":"help","description":"راهنما"}

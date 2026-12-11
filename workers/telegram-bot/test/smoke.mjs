@@ -52,6 +52,10 @@ globalThis.fetch = async (url, init = {}) => {
     return json({ ok: true, result: true });
   }
 
+  if (u.hostname === "www.aiwithmase.ir") {
+    return json({ valid: true, reason: "ok", expires_at: "2027-03-10 07:55:41", seconds_left: 100 });
+  }
+
   if (u.hostname !== "api.github.com") throw new Error(`unexpected fetch ${url}`);
   ghCalls.push({ method, path: u.pathname, body });
 
@@ -316,6 +320,42 @@ function makeRun(id, over = {}) {
   await tick();
   check("cookie token cleaned up", !kv.get(`cookies:tok:${token}`));
   check("cookie run cleaned up", !kv.get("run:250"));
+
+  kv.clear();
+  runs.clear();
+  jobs.clear();
+}
+
+// ---------------------------------------------------------------------------
+// 3c. awmvpn token -> a one-time link for the run -> cleanup
+// ---------------------------------------------------------------------------
+{
+  const tok = "awm_0123456789abcdef0123456789abcdef01234567";
+  await sendUpdate(message(tok));
+  check("a bare token is stored as the vpn token", kv.get("vpn:token") === tok);
+  check("vpn confirmation", (lastMsg()?.body.text || "").includes("توکن VPN ذخیره شد"));
+
+  const r = makeRun(260);
+  await sendUpdate(message("https://example.com/vpn-run.mp4"));
+  const dispatch = [...ghCalls].reverse().find((c) => c.method === "POST" && c.path.endsWith("/dispatches"));
+  const url = dispatch?.body.inputs.vpn_token_url || "";
+  check("run carries a vpn url", /^https:\/\/bot\.example\/vpn\/[a-f0-9]{32}$/.test(url), url);
+  const token = url.split("/").pop();
+
+  const res = await worker.fetch(new Request(url), env, ctx);
+  check("vpn endpoint serves the token", res.ok && (await res.text()) === tok);
+
+  r.status = "completed";
+  r.conclusion = "failure";
+  jobs.set(260, [
+    { id: 9002, name: "Main runner: download + silence-aware chunking", status: "completed", conclusion: "failure" },
+  ]);
+  await tick();
+  check("vpn token cleaned up", !kv.get(`vpn:tok:${token}`));
+  check("vpn run cleaned up", !kv.get("run:260"));
+
+  await sendUpdate(message("/vpn off"));
+  check("vpn token removed", !kv.get("vpn:token"));
 
   kv.clear();
   runs.clear();

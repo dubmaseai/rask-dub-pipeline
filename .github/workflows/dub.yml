@@ -95,6 +95,11 @@ on:
         required: false
         default: ""
         type: string
+      vpn_token_url:
+        description: "One-time URL with the awmvpn token, set by the bot | توکن VPN موقت"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -163,6 +168,10 @@ jobs:
 
       - name: Download, chunk and group
         id: prep
+        env:
+          PROMPT_TEXT: ${{ inputs.prompt }}
+          EXTRA: ${{ inputs.no_prompt && '--no-prompt' || '' }}
+          AWMVPN_TOKEN_URL: ${{ inputs.vpn_token_url }}
         run: |
           python scripts/prepare.py \
             --url "${{ inputs.video_url }}" \

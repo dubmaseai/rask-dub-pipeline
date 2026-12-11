@@ -21,6 +21,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
 import chunk_video  # noqa: E402
+import vpn_tunnel  # noqa: E402
 from prompts import resolve_prompt  # noqa: E402
 
 QUALITY_HEIGHTS = {
@@ -42,7 +43,7 @@ def run(cmd, check=True):
     return r.returncode
 
 
-def download(url: str, dest: str, quality: str) -> None:
+def download(url: str, dest: str, quality: str, proxy: str | None = None) -> None:
     height = QUALITY_HEIGHTS.get(quality)
     if os.path.exists(url):
         shutil.copy(url, dest)
@@ -57,7 +58,12 @@ def download(url: str, dest: str, quality: str) -> None:
         if height:
             fmt = f"bv*[height<={height}]+ba/b[height<={height}]/b"
         extra = []
-        cookies = os.environ.get("YT_COOKIES_FILE")
+        if proxy:
+            # The tunnel comes from a different network; the stored cookies
+            # belong to the old one and only add noise.
+            extra += ["--proxy", proxy]
+            print(f"[prepare] downloading through the VPN ({proxy})", flush=True)
+        cookies = None if proxy else os.environ.get("YT_COOKIES_FILE")
         if cookies and os.path.exists(cookies):
             extra += ["--cookies", cookies]
             try:
@@ -79,21 +85,21 @@ def download(url: str, dest: str, quality: str) -> None:
 
     if not direct:
         raise SystemExit(
-            "could not download this link. YouTube often blocks datacenter IPs "
-            "with 'Sign in to confirm you\'re not a bot'. Fix: export a fresh "
-            "cookies.txt from a logged-in browser and send it to the Telegram "
-            "bot as a file (it hands a one-time copy to the runner), or upload "
-            "the video yourself and pass a direct .mp4 URL."
+            "could not download this link. YouTube blocks datacenter IPs with "
+            "'Sign in to confirm you\'re not a bot'. The awmvpn tunnel (if "
+            "configured) avoids that; otherwise export a fresh cookies.txt and "
+            "send it to the bot, or pass a direct .mp4 URL."
         )
 
     import requests
+    proxies = {"http": proxy, "https": proxy} if proxy else None
     headers = {
         "user-agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                        "AppleWebKit/537.36 (KHTML, like Gecko) "
                        "Chrome/124.0 Safari/537.36"),
         "referer": url,
     }
-    with requests.get(url, stream=True, timeout=600, headers=headers) as r:
+    with requests.get(url, stream=True, timeout=600, headers=headers, proxies=proxies) as r:
         r.raise_for_status()
         with open(dest, "wb") as f:
             for c in r.iter_content(1 << 20):
@@ -143,7 +149,14 @@ def main():
     os.makedirs(args.workdir, exist_ok=True)
     source = os.path.join(args.workdir, "source.mp4")
     print(f"[prepare] downloading {args.url} ({args.quality})", flush=True)
-    download(args.url, source, args.quality)
+    # The VPN is only up while the file is being fetched (YouTube blocks the
+    # runner's own IP); the tunnel is torn down before any chunking starts.
+    tunnel = vpn_tunnel.maybe_start(args.workdir)
+    try:
+        download(args.url, source, args.quality, proxy=tunnel.proxy if tunnel else None)
+    finally:
+        if tunnel:
+            tunnel.stop()
     duration = chunk_video.probe_duration(source)
     height = chunk_video.probe_height(source)
     print(f"[prepare] source: {duration:.1f}s {height}p", flush=True)
